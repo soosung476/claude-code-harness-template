@@ -515,14 +515,16 @@ const evaluateReview = (rv, openBlocking, everBlocking, round) => {
   const rawFindings = Array.isArray(rv.findings) ? rv.findings : []
   const usedRoundIds = new Set()
   const findings = rawFindings.map((f, idx) => {
-    const baseId = normFindingId(f && f.id) || `R${round}-${idx + 1}`
+    const reportedId = normFindingId(f && f.id)
+    // 이전 라운드 차단 지적(미해결·해결 포함)의 ID를 재사용하면 기존 지적을 덮어써 수정 목록에서 사라지므로 현재 라운드 ID로 재발급
+    const baseId = reportedId && !everBlocking.has(reportedId) ? reportedId : `R${round}-${idx + 1}`
     let uniqueId = baseId
     let suffix = 2
-    while (usedRoundIds.has(uniqueId)) {
+    while (usedRoundIds.has(uniqueId) || everBlocking.has(uniqueId)) {
       uniqueId = `${baseId}-${suffix++}`
     }
     usedRoundIds.add(uniqueId)
-    return { ...f, id: uniqueId }
+    return { ...f, id: uniqueId, ...(reportedId && reportedId !== uniqueId ? { reported_id: reportedId } : {}) }
   })
   const blocking = findings.filter((f) => f.severity === 'blocker' || f.severity === 'major')
   const advisory = findings.filter((f) => f.severity === 'minor' || f.severity === 'nit')
@@ -767,7 +769,7 @@ const finish = (status, extra = {}) => {
       ? usableReview.preexisting_failures.map((s) => String(s || '').trim()).filter(Boolean)
       : []
   const checksSummary = lastReviewStale
-    ? '수정 이후 재검수가 중단되어 최신 검증 결과가 없음'
+    ? '수정 단계가 시작된 뒤 재검수를 마치지 못해 최신 검증 결과가 없음'
     : (usableReview && usableReview.checks_summary) || ''
   const advisories = extra.advisories || []
   const remaining = extra.remaining || []
@@ -1046,6 +1048,8 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   }
 
   phase('수정')
+  // 수정자가 파일을 일부 고친 뒤 중단될 수 있으므로, 호출 전에 직전 검수 결과를 '오래됨'으로 표시
+  lastReviewStale = true
   const fxCall = await call(buildFixPrompt(r, rv, [...openBlocking.values()], note), {
     agentType: 'fixer',
     ...optModel(CONFIG.devModel, CONFIG.devEffort),
@@ -1055,7 +1059,6 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   })
   if (!fxCall.ok) return finish('ABORTED', { reason: `수정 ${r} 에이전트 실행 실패: ${fxCall.error}` })
   const fx = fxCall.data
-  lastReviewStale = true
 
   addChangedFiles(fx.changed_files)
   addProjectMdNote(fx.project_md_update_needed)

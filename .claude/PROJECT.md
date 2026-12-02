@@ -20,7 +20,7 @@
 
 ## 검증 명령
 <!-- developer·fixer·reviewer가 이 명령을 그대로 실행합니다. CI와 동일하게 맞추세요.
-     워치 모드가 기본인 도구는 비대화형 명령(예: `pnpm vitest run`, `jest --ci`, `pytest -q`)으로 적고,
+     워치 모드가 기본인 도구는 비대화형 명령(예: `pnpm vitest run`, `npx jest --ci`, `pytest -q`)으로 적고,
      커스텀 스크립트는 `npm run *` 같은 와일드카드 대신 스크립트 이름을 정확히 명시해
      `.claude/settings.json`의 permissions.allow에도 추가하세요 (예: `Bash(pnpm run test:unit)`). -->
 | 목적 | 명령 | 비고 |

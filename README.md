@@ -11,7 +11,7 @@
 |---|---|---|
 | **언제 쓰나** | 탐색, Spike, 프로토타이핑, UI 조정, 간단한 버그/오타 수정, PR 리뷰 피드백 반영 | AC(완료 기준)가 정리된 기능 구현, 핵심 비즈니스 로직, 복잡한 버그 수정, 리팩터링 |
 | **방식** | 일반 Claude Code처럼 리드(메인 세션)가 직접 빠르게 수정·대화 | 리드가 스펙/AC 정리 → `developer` → `reviewer` → `fixer` (매 단계 새 1회용 세션) |
-| **가드 차단** | `.claude/` 엔진 파일 편집 차단 (일반 코드는 빠른 이터레이션 우선) | `reviewer`의 편집 도구(`Write`·`Edit`·`NotebookEdit`) 차단 + `permissionMode: default` 고정, `.claude/` 엔진·로컬 설정 파일 편집(`Edit`/`Write`) 차단, `--fix`/`--write`/`-u` 등 변조 플래그 `ask` 확인 |
+| **가드 차단** | `.claude/` 엔진 파일 편집·위험 `git` 명령 차단 (세션 공통 규칙, 일반 코드는 빠른 이터레이션 우선) | `reviewer`의 편집 도구(`Write`·`Edit`·`NotebookEdit`) 제거, `.claude/` 엔진·로컬 설정 파일 편집(`Edit`/`Write`) 차단, 테스트 스냅샷 갱신(`-u`/`--update*`)·unsafe 자동 수정 플래그 `ask` 확인 |
 | **결과물** | 즉시 수정된 코드 | 검증된 코드 + AC 검증표 + PR 본문용 요약(`pr_summary`) |
 
 ---
@@ -29,7 +29,7 @@
 ├── .gitignore                    # 개인 설정(.claude/settings.local.json) 무시
 └── .claude/
     ├── PROJECT.md                # 팀이 관리하는 프로젝트 스택·검증 명령·코딩 규약
-    ├── settings.json             # 읽기 git + 구체적 검증 스크립트 허용, 변조 플래그(--fix/--write/-u) ask, .claude/ 편집·배포·위험 git 명령 deny
+    ├── settings.json             # 읽기 git + 구체적 검증 스크립트 허용, 스냅샷 갱신·unsafe 자동 수정 플래그 ask, .claude/ 편집·배포·위험 git 명령 deny
     ├── workflows/
     │   └── dev.js                # 개발 → 검수 → 수정 오케스트레이터 (JSON 핸드오프)
     └── agents/
@@ -103,8 +103,15 @@ npx github:soosung476/claude-code-harness-template --update
 - 이 프로토타입은 **도입 마찰을 줄이기 위해 `PreToolUse` 훅 가드를 뺀 경량 구성**입니다.
 - `settings.json`의 `deny` 규칙으로 프로젝트 루트 기준 `/.claude/agents/**`, `/.claude/workflows/**`, `/.claude/settings.json`, `/.claude/settings.local.json`에 대한 `Edit`/`Write` 도구를 차단해 개발 에이전트가 검수자 정의나 로컬 권한 설정을 변조하는 것을 방지합니다.
   - 전역 `deny` 규칙이므로 Track 1 메인 세션에서도 Claude가 위 `.claude/` 엔진 파일을 직접 수정할 수 없습니다. 하네스 자체를 유지보수할 때는 에디터로 직접 편집하거나 일시적으로 조정한 뒤 PR로 리뷰받으세요.
-- `reviewer`는 `Write`·`Edit`·`NotebookEdit`이 차단되고 `permissionMode: default`로 고정되어 메인 세션의 `acceptEdits` 모드를 상속하지 않으며, `--fix`/`--write`/`-u` 등 작업 트리를 바꾸는 검증 플래그도 `permissions.ask`로 승인을 요구합니다. 다만 테스트 실행을 위해 `Bash`는 열려 있으므로 **`Bash`를 통한 파일 수정·쓰기 `git` 금지는 여전히 프롬프트 규약에 의존**합니다(특히 메인 세션을 `bypassPermissions` 모드로 실행하면 `reviewer`에도 우회가 적용될 수 있습니다).
-- `settings.json`의 `Bash` `deny` 규칙은 패키지 레지스트리 배포와 `git push --force`/`reset --hard`/`clean -f`/`checkout -- .`/`restore`/`stash`/`switch -f` 같은 파괴적·작업 트리 변조 명령에 대한 **실수 방지용 패턴**이며, 완전한 보안 샌드박스가 아닙니다. 강제 차단이 꼭 필요한 조직에서는 별도 `PreToolUse` 가드 훅과 원격 CI 보호 규칙을 병행하세요.
+- `reviewer`는 `disallowedTools`로 `Write`·`Edit`·`NotebookEdit`이 도구 목록에서 빠져 있습니다.
+- **에이전트 정의의 `permissionMode`는 메인 세션이 `default`·`dontAsk` 모드일 때만 적용됩니다.** 메인 세션이 `acceptEdits`·`auto`·`bypassPermissions`이면 모든 하위 에이전트가 그 모드로 실행되고 `permissionMode` 설정(`reviewer: default`, `developer`·`fixer: acceptEdits`)은 무시됩니다. 메인 세션이 `plan`이면 하위 에이전트도 `plan`으로 실행됩니다([공식 문서](https://code.claude.com/docs/en/sub-agents)).
+  - 테스트 실행을 위해 `Bash`는 열려 있으므로 **`Bash`를 통한 파일 수정·쓰기 `git` 금지는 프롬프트 규약에 의존**합니다. `settings.json`의 `ask`·`deny` 규칙은 모든 모드에서 유지되지만, 목록에 없는 `Bash` 명령은 `acceptEdits`에서는 일반 파일 시스템 명령이, `auto`에서는 분류기가 허용한 명령이, `bypassPermissions`에서는 대부분이 확인 없이 실행될 수 있습니다.
+  - `reviewer`를 `default` 모드로 묶어 두는 효과가 필요하면 Track 2를 실행할 때 메인 세션을 `default` 모드로 두고, `bypassPermissions` 모드에서는 Track 2를 실행하지 마세요.
+- `permissions.ask`는 **실패하는 검사를 기대값이나 코드 의미를 바꿔 통과시킬 수 있는 플래그**에만 확인을 요구합니다. 대상은 테스트 스냅샷 갱신(`-u`, `--update`, `--updateSnapshot`, `--update-snapshots`)과 unsafe 자동 수정(`biome --unsafe`, `ruff --unsafe-fixes`)입니다.
+  - 포매터·안전한 린트 자동 수정(`--fix`, `--write`, `gofmt -w`, `cargo clippy --fix`)은 기계적 변경이고 diff·리뷰·CI로 다시 검증되므로 개발 마찰을 줄이기 위해 확인 대상에서 뺐습니다. 린트 자동 수정(예: `npx eslint --fix`, `ruff check --fix`)과 주요 포매터 쓰기 명령(`npx prettier --write`, `biome format`, `ruff format`, `gofmt -w`, `go fmt`, `cargo fmt`, 그리고 정확한 이름의 `format` 스크립트)은 `allow`에 있어 확인 없이 실행됩니다. `reviewer`의 자동 수정 금지는 프롬프트 규약에만 의존합니다.
+  - 모든 도구·플래그를 망라하지 않으므로(예: Go 골든 파일 `-update`, pytest 스냅샷 플러그인) 팀 스택에서 쓰는 스냅샷·기대값 갱신 플래그는 직접 추가하세요. `-u`처럼 짧은 플래그는 `Bash(npx jest * -u)`처럼 **앞에 공백을 둔 독립 인자 형태**로 적어야 `date-utils.test.ts` 같은 경로에 오탐하지 않습니다(`*`는 공백을 포함한 모든 문자열과 일치).
+- `settings.json`의 `Bash` `deny` 규칙은 패키지 레지스트리 배포와 `git push --force`/`reset --hard`/`clean -f`/`checkout -- .`/`restore`/`stash`(쓰기 하위 명령)/`switch -f` 같은 파괴적·작업 트리 변조 명령에 대한 **실수 방지용 패턴**이며, 완전한 보안 샌드박스가 아닙니다. 강제 차단이 꼭 필요한 조직에서는 별도 `PreToolUse` 가드 훅과 원격 CI 보호 규칙을 병행하세요.
+- 이 `deny`·`ask` 규칙은 세션 전체에 적용되므로 **Track 1 메인 세션에도 똑같이 적용**됩니다. Claude는 `git stash`(`push`·`pop`·`drop` 등)와 `git restore`(`--staged` 포함)를 실행할 수 없습니다. `git stash list`·`git stash show` 조회는 허용됩니다. 꼭 필요하면 프롬프트에 `! git stash`처럼 `!`를 붙여 직접 실행하고, 스테이징 해제만 필요하면 `git reset -- <파일>`을 사용하세요.
 
 ---
 
