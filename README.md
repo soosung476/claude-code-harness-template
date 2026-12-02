@@ -16,13 +16,16 @@
 
 ---
 
-## 파일 구성 (총 10개, 외부 스크립트 의존성 없음)
+## 파일 구성 (외부 런타임 의존성 없음)
 
 ```text
 .
 ├── CLAUDE.md                     # 메인 세션(리드)용 2-트랙 운영 가이드
 ├── README.md                     # 팀 온보딩·적용 가이드 (이 문서)
-├── .gitattributes                # macOS/Linux/Windows 줄바꿈(LF) 통일
+├── package.json                  # npx github:... 원라인 설치기 메타데이터
+├── bin/
+│   └── install.mjs               # .git 없이 하네스 파일만 복사·업데이트하는 설치 스크립트
+├── .gitattributes                # macOS/Linux/Windows 줄바꿈(LF) 통일 (템플릿 저장소용)
 ├── .gitignore                    # 개인 설정(.claude/settings.local.json) 무시
 └── .claude/
     ├── PROJECT.md                # 팀이 관리하는 프로젝트 스택·검증 명령·코딩 규약
@@ -53,16 +56,37 @@
 1. 이 저장소 상단의 **`Use this template` → `Create a new repository`** 버튼으로 새 저장소를 생성합니다.
 2. 클론 후 `.claude/PROJECT.md`에 프로젝트 스택·검증 명령·코딩 규약을 채우고 커밋합니다.
 
-### 기존 팀 프로젝트에 적용하기 (4단계)
+### 기존 팀 프로젝트에 적용하기 (권장: `npx` 원라인 설치)
 
-1. **파일 복사**: 이 저장소의 `.claude/`, `CLAUDE.md`를 팀 프로젝트 루트로 복사합니다. (`.gitignore`에는 `.claude/settings.local.json` 한 줄만 추가)
-   - **`.gitattributes` 주의**: 이미 CRLF 파일이 섞인 기존 프로젝트에 `* text=auto eol=lf`를 바로 넣으면 다음 커밋에서 대량의 줄바꿈 diff가 생길 수 있습니다. 기존 프로젝트에서는 별도의 줄바꿈 정규화 커밋으로 적용하거나 `.gitattributes` 복사를 건너뛰세요.
-2. **`.claude/PROJECT.md` 및 `.claude/settings.json` 맞추기**:
+> 팀 프로젝트당 **담당자 1명만** 설치해 PR로 머지하면, 나머지 팀원들은 이 템플릿 저장소를 따로 받을 필요 없이 기존 프로젝트 `git pull`만으로 바로 사용할 수 있습니다.
+
+1. **하네스 파일만 설치 (`.git` 복사 없음)**: 적용할 프로젝트 루트에서 실행합니다. (Node.js 18+ 필요)
+
+```bash
+# 최초 도입 (기존 파일은 덮어쓰지 않음, .gitignore에 .claude/settings.local.json 자동 추가)
+npx github:soosung476/claude-code-harness-template
+
+# 특정 버전(Git 태그)으로 고정 도입
+npx github:soosung476/claude-code-harness-template#v1.0.0
+
+# 변경 예정 내역만 미리보기
+npx github:soosung476/claude-code-harness-template --dry-run
+```
+
+   - `.claude/`와 `CLAUDE.md`만 복사되며, `.git`·`README.md`·설치기(`package.json`, `bin/`)·`.gitattributes`는 대상 프로젝트에 복사되지 않습니다.
+   - **수동 복사 대안**: Node.js가 없는 환경이라면 GitHub에서 압축파일을 받아 `.claude/`와 `CLAUDE.md`만 복사하고 `.gitignore`에 `.claude/settings.local.json` 한 줄을 추가하세요. (이미 CRLF 파일이 섞인 기존 프로젝트에는 `.gitattributes`를 바로 복사하지 마세요.)
+2. **하네스 추후 업데이트**: 템플릿의 에이전트(`agents/*.md`)·워크플로(`workflows/dev.js`)가 개선되었을 때 아래 명령으로 **팀 설정 파일(`PROJECT.md`, `settings.json`, `CLAUDE.md`)은 보존한 채 엔진 파일만 안전하게 갱신**할 수 있습니다.
+
+```bash
+npx github:soosung476/claude-code-harness-template --update
+```
+
+3. **`.claude/PROJECT.md` 및 `.claude/settings.json` 맞추기**:
    - `.claude/PROJECT.md`에 기술 스택, 비대화형 검증 명령(예: `pnpm vitest run`, `pytest -q`), 코딩 규약을 적고 커밋합니다.
    - 프로젝트 전용 스크립트(예: `pnpm run test:unit`)가 필요하다면 `.claude/PROJECT.md`에 적은 **구체적 스크립트 이름만** `.claude/settings.json`의 `permissions.allow`에 추가하세요. `npm run *`, `pnpm run *`, `bun run *` 같은 광범위한 허용은 `deploy`·`release`·`db:reset`이나 임의 파일 실행까지 열어주므로 피합니다.
    - 사내 인프라·서버 배포 명령(예: `kubectl apply`, `terraform apply`, `serverless deploy`)은 팀 정책에 맞게 `permissions.deny`에 추가하세요.
-3. **(선택) `dev.js` 상단 `CONFIG` 조정**: 팀 정책에 따라 최대 수정 횟수(`maxFix`, 0~3)나 단계별 모델/effort를 필요할 때만 지정합니다.
-4. **팀 도입 필수 체크리스트 (원격 CI + `CODEOWNERS`)**:
+4. **(선택) `dev.js` 상단 `CONFIG` 조정**: 팀 정책에 따라 최대 수정 횟수(`maxFix`, 0~3)나 단계별 모델/effort를 필요할 때만 지정합니다.
+5. **팀 도입 필수 체크리스트 (원격 CI + `CODEOWNERS`)**:
    - **원격 CI 필수 연동**: 이 경량 하네스는 로컬 테스트 통과를 기계적으로 검증하는 게이트를 두지 않고, Track 1은 검수 단계 자체가 없습니다. 반드시 GitHub Actions 등 원격 CI에서 **① 테스트·린트·타입체크·빌드 실행**과 **② 테스트 삭제, `.skip`/`.only`, 억제 주석, 비밀키 노출 등 위생 검사**를 머지 필수 체크로 설정하세요.
    - **`CODEOWNERS` 설정**: 에이전트 정의와 워크플로가 PR로 무단 변경되지 않도록 `.github/CODEOWNERS`로 승인자를 지정하세요.
 
@@ -80,7 +104,7 @@
 - `settings.json`의 `deny` 규칙으로 프로젝트 루트 기준 `/.claude/agents/**`, `/.claude/workflows/**`, `/.claude/settings.json`, `/.claude/settings.local.json`에 대한 `Edit`/`Write` 도구를 차단해 개발 에이전트가 검수자 정의나 로컬 권한 설정을 변조하는 것을 방지합니다.
   - 전역 `deny` 규칙이므로 Track 1 메인 세션에서도 Claude가 위 `.claude/` 엔진 파일을 직접 수정할 수 없습니다. 하네스 자체를 유지보수할 때는 에디터로 직접 편집하거나 일시적으로 조정한 뒤 PR로 리뷰받으세요.
 - `reviewer`는 `Write`·`Edit`·`NotebookEdit`이 차단되고 `permissionMode: default`로 고정되어 메인 세션의 `acceptEdits` 모드를 상속하지 않으며, `--fix`/`--write`/`-u` 등 작업 트리를 바꾸는 검증 플래그도 `permissions.ask`로 승인을 요구합니다. 다만 테스트 실행을 위해 `Bash`는 열려 있으므로 **`Bash`를 통한 파일 수정·쓰기 `git` 금지는 여전히 프롬프트 규약에 의존**합니다(특히 메인 세션을 `bypassPermissions` 모드로 실행하면 `reviewer`에도 우회가 적용될 수 있습니다).
-- `settings.json`의 `Bash` `deny` 규칙은 패키지 레지스트리 배포와 `git push --force`/`reset --hard`/`clean -f` 같은 파괴적 명령에 대한 **실수 방지용 패턴**이며, 완전한 보안 샌드박스가 아닙니다. 강제 차단이 꼭 필요한 조직에서는 별도 `PreToolUse` 가드 훅과 원격 CI 보호 규칙을 병행하세요.
+- `settings.json`의 `Bash` `deny` 규칙은 패키지 레지스트리 배포와 `git push --force`/`reset --hard`/`clean -f`/`checkout -- .`/`restore`/`stash`/`switch -f` 같은 파괴적·작업 트리 변조 명령에 대한 **실수 방지용 패턴**이며, 완전한 보안 샌드박스가 아닙니다. 강제 차단이 꼭 필요한 조직에서는 별도 `PreToolUse` 가드 훅과 원격 CI 보호 규칙을 병행하세요.
 
 ---
 

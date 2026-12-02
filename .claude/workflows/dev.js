@@ -28,7 +28,7 @@ const clampMaxFix = (val, fallback) => {
 
 const DEFAULT_MAX_FIX = clampMaxFix(CONFIG.maxFix, 2)
 
-const stripBullet = (s) => String(s || '').replace(/^\s*[-*+]\s+/, '').trim()
+const stripBullet = (s) => String(s || '').replace(/^\s*(?:[-*+]\s+)?(?:\d+[.)]\s+)?/, '').trim()
 
 const toList = (val) => {
   if (Array.isArray(val)) return val.map(stripBullet).filter(Boolean)
@@ -44,7 +44,7 @@ const normAcId = (raw) => {
 const normFindingId = (raw) => String(raw || '').trim().toUpperCase()
 
 const normalizeNumberedItems = (items, prefix) => {
-  const re = new RegExp(`^${prefix}[-_\\s]?(\\d+)\\s*[:：]\\s*(.*)$`, 'i')
+  const re = new RegExp(`^[*_\`]*${prefix}[-_\\s]?(\\d+)[*_\`]*\\s*[:：]\\s*(.*)$`, 'i')
   const parsed = items
     .map((item) => {
       const m = item.match(re)
@@ -86,7 +86,7 @@ const extractAcsFromText = (text) => {
   const byId = new Map()
   const duplicateIds = []
   const seen = new Set()
-  const lineRe = /^\s*(?:[-*+]|\d+[.)])?\s*[*_`]*AC[-_\s]?(\d+)[*_`]*\s*[:：]\s*(.+?)\s*$/gim
+  const lineRe = /^\s*(?:[-*+]\s+)?(?:\d+[.)]\s+)?[*_`]*AC[-_\s]?(\d+)[*_`]*\s*[:：]\s*(.+?)\s*$/gim
   let m
   while ((m = lineRe.exec(text)) !== null) {
     const id = `AC-${Number(m[1])}`
@@ -263,7 +263,21 @@ const REVIEW_SCHEMA = {
   type: 'object',
   properties: {
     verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
-    checks_passed: { type: 'boolean', description: '직접 실행한 프로젝트 검증(테스트·린트·타입체크·빌드)이 모두 통과했는가' },
+    checks_passed: {
+      type: 'boolean',
+      description: '직접 실행한 프로젝트 공식 검증(테스트·린트·타입체크·빌드)이 오류 없이 모두 통과했는가 (기존 레거시 오류라도 실패가 있으면 false)',
+    },
+    preexisting_failures_only: {
+      type: 'boolean',
+      description:
+        'checks_passed가 false일 때만 true 가능: 이번 변경 파일·관련 테스트·빌드가 모두 통과했고, 남은 실패가 이번 변경과 명백히 무관한 기존 레거시 오류뿐임이 직접 확인되었는가 (불확실하거나 신규 실패가 하나라도 있으면 반드시 false)',
+    },
+    preexisting_failures: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'preexisting_failures_only가 true일 때: 이번 변경과 무관함이 확인된 기존 레거시 실패 목록(파일/명령·오류 요약·무관 근거). 없으면 빈 배열',
+    },
     checks_summary: { type: 'string', description: '직접 실행한 검증 명령과 결과 요약' },
     ac_results: {
       type: 'array',
@@ -297,7 +311,8 @@ const REVIEW_SCHEMA = {
     },
     previous_findings: {
       type: 'array',
-      description: '라운드 2 이상: 이전 라운드의 blocker·major 지적에 대한 해소 판정만 기입 (minor·nit은 넣지 말 것, 라운드 1은 빈 배열)',
+      description:
+        '라운드 2 이상: 이전 라운드 미해결 blocker·major 지적의 RESOLVED/UNRESOLVED 판정과, 이전에 해결된 차단 지적 중 회귀가 확인된 항목의 REGRESSED 판정 기입 (정상 유지 중인 해결 항목과 이전 minor·nit은 넣지 말 것, 라운드 1은 빈 배열)',
       items: {
         type: 'object',
         properties: {
@@ -310,7 +325,17 @@ const REVIEW_SCHEMA = {
     },
     summary: { type: 'string', description: '판정 근거 3줄 이내' },
   },
-  required: ['verdict', 'checks_passed', 'checks_summary', 'ac_results', 'findings', 'previous_findings', 'summary'],
+  required: [
+    'verdict',
+    'checks_passed',
+    'preexisting_failures_only',
+    'preexisting_failures',
+    'checks_summary',
+    'ac_results',
+    'findings',
+    'previous_findings',
+    'summary',
+  ],
 }
 
 const FIX_SCHEMA = {
@@ -388,6 +413,15 @@ const formatFindings = (findings) =>
         .join('\n\n')
     : '- 없음'
 
+const formatResolvedFindings = (findings) =>
+  findings
+    .map(
+      (f) =>
+        `- **${f.id}** [${f.severity}] ${f.title} (${f.location}) — ${f.problem}` +
+        (f.resolvedRound ? ` (라운드 ${f.resolvedRound}에서 RESOLVED)` : '')
+    )
+    .join('\n')
+
 const formatAcResults = (acResults) =>
   (acResults || []).length
     ? acResults.map((a) => `- ${a.id}: ${a.status} — ${a.evidence}`).join('\n')
@@ -407,7 +441,7 @@ const buildDevPrompt = () =>
     '에이전트 정의(.claude/agents/developer.md)와 .claude/PROJECT.md의 규약을 따르고, 끝나면 구조화 출력으로 반환하라.',
   ].join('\n')
 
-const buildReviewPrompt = (r, lastWriterLabel, lastWriterBlock, openBlockingList, note) =>
+const buildReviewPrompt = (r, lastWriterLabel, lastWriterBlock, openBlockingList, resolvedBlockingList, note) =>
   [
     `검수 라운드 ${r}/${MAX_REVIEW}.` +
       (r === MAX_REVIEW ? ' 최종 라운드다 — FAIL이면 워크플로는 FAILED로 종료된다.' : ''),
@@ -423,8 +457,15 @@ const buildReviewPrompt = (r, lastWriterLabel, lastWriterBlock, openBlockingList
     ...(openBlockingList.length
       ? [
           '',
-          '## 이전 라운드 미해결 차단 지적 (blocker · major만 — 모두 previous_findings에 RESOLVED / UNRESOLVED / REGRESSED로 판정할 것. 이전 minor·nit은 previous_findings에 넣지 말 것)',
+          '## 이전 라운드 미해결 차단 지적 (blocker · major만 — 모두 previous_findings에 RESOLVED 또는 UNRESOLVED로 판정할 것. 이전 minor·nit은 previous_findings에 넣지 말 것)',
           formatFindings(openBlockingList),
+        ]
+      : []),
+    ...(resolvedBlockingList.length
+      ? [
+          '',
+          '## 이전 라운드에서 해결된 차단 지적 (회귀 참고용 — 후속 수정으로 회귀가 확인된 항목만 previous_findings에 REGRESSED로 보고하고, 정상 유지 중이면 기입하지 말 것)',
+          formatResolvedFindings(resolvedBlockingList),
         ]
       : []),
     ...(note ? ['', '## 오케스트레이터 메모', note] : []),
@@ -437,6 +478,11 @@ const buildFixPrompt = (k, reviewRes, openBlockingList, note) => {
     .map((a) => ({ ...a, id: normAcId(a.id) }))
     .filter((a) => EXPECTED_AC_SET.has(a.id) && a.status !== 'MET')
   const advisories = (reviewRes.findings || []).filter((f) => f.severity === 'minor' || f.severity === 'nit')
+  const checksLabel = reviewRes.checks_passed
+    ? 'PASS'
+    : reviewRes.preexisting_failures_only
+      ? '기존 레거시 실패만 존재(변경 범위 통과)'
+      : 'FAIL'
   return [
     `수정 ${k}/${MAX_FIX}회차. 직전 검수(라운드 ${k})의 모든 차단 원인을 근본적으로 해결하라.` +
       (k === MAX_FIX ? ' 마지막 수정 기회다 — 다음 검수가 FAIL이면 워크플로는 실패로 종료된다.' : ''),
@@ -445,7 +491,7 @@ const buildFixPrompt = (k, reviewRes, openBlockingList, note) => {
     INPUT.specText,
     '',
     `## 검수 ${k} 요약`,
-    `- 검증 결과(${reviewRes.checks_passed ? 'PASS' : 'FAIL'}): ${reviewRes.checks_summary}`,
+    `- 검증 결과(${checksLabel}): ${reviewRes.checks_summary}`,
     `- 총평: ${reviewRes.summary}`,
     ...(notMet.length ? ['', '## 미충족 수락 기준 (NOT_MET)', formatAcResults(notMet)] : []),
     '',
@@ -522,8 +568,16 @@ const evaluateReview = (rv, openBlocking, everBlocking, round) => {
   const missingPrev = [...openBlocking.keys()].filter((id) => !prevMap.has(id))
   const unresolvedPrev = prevList.filter((p) => p.status !== 'RESOLVED')
 
+  const preexistingFailures = Array.isArray(rv.preexisting_failures)
+    ? rv.preexisting_failures.map((s) => String(s || '').trim()).filter(Boolean)
+    : []
+  const checksAcceptable =
+    rv.checks_passed === true || (rv.preexisting_failures_only === true && preexistingFailures.length > 0)
+  const missingPreexistingEvidence =
+    rv.checks_passed !== true && rv.preexisting_failures_only === true && preexistingFailures.length === 0
+
   const conditionsHold =
-    rv.checks_passed === true &&
+    checksAcceptable &&
     acResults.length > 0 &&
     missingAcIds.length === 0 &&
     dupAcIds.length === 0 &&
@@ -535,11 +589,12 @@ const evaluateReview = (rv, openBlocking, everBlocking, round) => {
     dupPrevIds.length === 0
 
   const onlyReviewOmission =
-    rv.checks_passed === true &&
+    (checksAcceptable || missingPreexistingEvidence) &&
     blocking.length === 0 &&
     notMet.length === 0 &&
     unresolvedPrev.length === 0 &&
-    (missingAcIds.length > 0 ||
+    (missingPreexistingEvidence ||
+      missingAcIds.length > 0 ||
       dupAcIds.length > 0 ||
       unknownAcIds.length > 0 ||
       missingPrev.length > 0 ||
@@ -558,6 +613,9 @@ const evaluateReview = (rv, openBlocking, everBlocking, round) => {
     missingPrev,
     dupPrevIds: [...new Set(dupPrevIds)],
     unresolvedPrev,
+    preexistingFailures,
+    checksAcceptable,
+    missingPreexistingEvidence,
     conditionsHold,
     onlyReviewOmission,
     pass: rv.verdict === 'PASS' && conditionsHold,
@@ -566,14 +624,39 @@ const evaluateReview = (rv, openBlocking, everBlocking, round) => {
   }
 }
 
+const formatOmissionDetail = (ev) =>
+  [
+    ...(ev.missingPreexistingEvidence ? ['기존 레거시 실패 근거(preexisting_failures) 누락'] : []),
+    ...(ev.missingAcIds.length ? [`누락 AC: ${ev.missingAcIds.join(', ')}`] : []),
+    ...(ev.dupAcIds.length ? [`중복 AC: ${ev.dupAcIds.join(', ')}`] : []),
+    ...(ev.unknownAcIds.length ? [`미등록 AC: ${ev.unknownAcIds.join(', ')}`] : []),
+    ...(ev.missingPrev.length ? [`누락 이전 지적: ${ev.missingPrev.join(', ')}`] : []),
+    ...(ev.dupPrevIds.length ? [`중복 이전 지적: ${ev.dupPrevIds.join(', ')}`] : []),
+  ].join(' / ')
+
 // ---------------------------------------------------------------- PR 요약 생성
 const escapeCell = (s) => String(s || '').replace(/\|/g, '\\|').replace(/\n/g, ' ')
 
-const buildPrSummary = ({ status, summary, workSummaries, changedFiles, acResults, checksSummary, advisories, remaining, projectMdUpdates, reviews, fixes }) => {
+const buildPrSummary = ({
+  status,
+  summary,
+  workSummaries,
+  changedFiles,
+  acResults,
+  checksSummary,
+  preexistingFailures,
+  advisories,
+  remaining,
+  projectMdUpdates,
+  reviews,
+  reviewRetries,
+  fixes,
+}) => {
+  const reviewLabel = reviewRetries ? `검수 ${reviews}회(재확인 ${reviewRetries}회 포함)` : `검수 ${reviews}회`
   const lines = [
     `## ${INPUT.title}`,
     '',
-    `- **워크플로 결과**: \`${status}\` (검수 ${reviews}회 · 수정 ${fixes}회)`,
+    `- **워크플로 결과**: \`${status}\` (${reviewLabel} · 수정 ${fixes}회)`,
     ...(summary ? [`- **최종 요약**: ${summary}`] : []),
     ...(checksSummary ? [`- **검증**: ${checksSummary}`] : []),
   ]
@@ -609,6 +692,13 @@ const buildPrSummary = ({ status, summary, workSummaries, changedFiles, acResult
     lines.push(`| ${id} | ${escapeCell(desc)} | ${r ? r.status : '미검증'} | ${escapeCell(r ? r.evidence : '-')} |`)
   }
 
+  if (preexistingFailures.length) {
+    lines.push(
+      '',
+      '### 제외된 기존 레거시 검증 실패 (이번 변경과 무관 확인됨)',
+      ...preexistingFailures.map((f) => `- ${f}`)
+    )
+  }
   if (remaining.length) {
     lines.push('', '### 남은 차단 지적', ...remaining.map((r) => `- ${r}`))
   }
@@ -658,7 +748,9 @@ const call = async (prompt, opts) => {
 }
 
 const finish = (status, extra = {}) => {
-  const reviews = trail.filter((t) => t.stage === 'review').length
+  const reviewEntries = trail.filter((t) => t.stage === 'review')
+  const reviews = reviewEntries.length
+  const reviewRetries = reviewEntries.filter((t) => (t.attempt || 1) > 1).length
   const fixes = trail.filter((t) => t.stage === 'fix').length
   const changedFiles = [...changedFilesSet]
   const usableReview = lastReview && !lastReviewStale ? lastReview : null
@@ -667,6 +759,13 @@ const finish = (status, extra = {}) => {
         .map((a) => ({ ...a, id: normAcId(a.id) }))
         .filter((a) => EXPECTED_AC_SET.has(a.id))
     : []
+  const preexistingFailures =
+    usableReview &&
+    usableReview.checks_passed !== true &&
+    usableReview.preexisting_failures_only === true &&
+    Array.isArray(usableReview.preexisting_failures)
+      ? usableReview.preexisting_failures.map((s) => String(s || '').trim()).filter(Boolean)
+      : []
   const checksSummary = lastReviewStale
     ? '수정 이후 재검수가 중단되어 최신 검증 결과가 없음'
     : (usableReview && usableReview.checks_summary) || ''
@@ -678,11 +777,13 @@ const finish = (status, extra = {}) => {
     title: INPUT.title,
     status,
     reviews,
+    ...(reviewRetries ? { review_retries: reviewRetries } : {}),
     fixes_used: fixes,
     summary,
     work_summaries: workSummaries,
     changed_files: changedFiles,
     ac_results: acResults,
+    ...(preexistingFailures.length ? { preexisting_failures: preexistingFailures } : {}),
     advisories,
     ...(remaining.length ? { remaining } : {}),
     ...(projectMdUpdates.length ? { project_md_updates: projectMdUpdates } : {}),
@@ -695,10 +796,12 @@ const finish = (status, extra = {}) => {
       changedFiles,
       acResults,
       checksSummary,
+      preexistingFailures,
       advisories,
       remaining,
       projectMdUpdates,
       reviews,
+      reviewRetries,
       fixes,
     }),
   }
@@ -751,7 +854,8 @@ let note = (dev.checks_run || []).some((c) => c.result !== 'PASS')
 for (let r = 1; r <= MAX_REVIEW; r++) {
   phase('검수')
   const openListBefore = [...openBlocking.values()]
-  const rvCall = await call(buildReviewPrompt(r, lastWriterLabel, lastWriterBlock, openListBefore, note), {
+  const resolvedListBefore = [...everBlocking.values()].filter((f) => !openBlocking.has(f.id))
+  const rvCall = await call(buildReviewPrompt(r, lastWriterLabel, lastWriterBlock, openListBefore, resolvedListBefore, note), {
     agentType: 'reviewer',
     ...optModel(CONFIG.reviewModel, CONFIG.reviewEffort),
     label: `검수 ${r}/${MAX_REVIEW} · ${INPUT.title}`,
@@ -764,14 +868,35 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   lastReviewStale = false
 
   let ev = evaluateReview(rv, openBlocking, everBlocking, r)
+  let retriedThisRound = false
 
   // 근거 없는 FAIL 또는 코드 결함 없이 검수 판정 항목만 누락·중복된 경우: 수정 기회를 날리지 않고 검수만 1회 재요청
   if (ev.ungroundedFail || ev.onlyReviewOmission) {
+    retriedThisRound = true
+    const firstOmitDetail = formatOmissionDetail(ev)
+    trail.push({
+      stage: 'review',
+      round: r,
+      attempt: 1,
+      retried: true,
+      verdict: rv.verdict,
+      checks_passed: rv.checks_passed,
+      ...(rv.preexisting_failures_only ? { preexisting_failures_only: true } : {}),
+      ...(ev.ungroundedFail ? { ungrounded: true } : { omission: firstOmitDetail }),
+      summary: rv.summary,
+    })
+
     const clarifyParts = []
     if (ev.ungroundedFail) {
       clarifyParts.push(
         '직전 검수가 FAIL을 반환했으나 차단 근거(검증 실패 · NOT_MET AC · blocker/major 지적 · 이전 차단 지적 미해결)가 없었다. ' +
-          '실제 차단 결함이 있다면 blocker/major 지적·NOT_MET·checks_passed=false로 명시하고, 없다면 minor/nit은 참고로만 남기고 PASS로 판정하라.'
+          '실제 차단 결함이 있다면 blocker/major 지적·NOT_MET·checks_passed=false(preexisting_failures_only=false)로 명시하고, 없다면 minor/nit은 참고로만 남기고 PASS로 판정하라.'
+      )
+    }
+    if (ev.missingPreexistingEvidence) {
+      clarifyParts.push(
+        'preexisting_failures_only=true로 보고했으나 preexisting_failures 근거 목록이 비어 있다. ' +
+          '무관한 기존 레거시 실패의 위치·내용·무관 근거를 preexisting_failures에 구체적으로 기입하거나, 확인되지 않았다면 preexisting_failures_only=false로 판정하라.'
       )
     }
     if (ev.missingAcIds.length) clarifyParts.push(`누락된 AC를 빠짐없이 판정하라: ${ev.missingAcIds.join(', ')}`)
@@ -780,8 +905,9 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
     if (ev.missingPrev.length) clarifyParts.push(`누락된 이전 차단 지적을 previous_findings에 판정하라: ${ev.missingPrev.join(', ')}`)
     if (ev.dupPrevIds.length) clarifyParts.push(`previous_findings의 중복 ID를 하나로 정리하라: ${ev.dupPrevIds.join(', ')}`)
 
+    const retryNote = [note, ...clarifyParts].filter(Boolean).join('\n')
     log(`${INPUT.title}: 검수 ${r} 형식/근거 보완을 위해 1회 재검수 (${ev.ungroundedFail ? '근거 없는 FAIL' : '판정 항목 누락/중복'})`)
-    const retryCall = await call(buildReviewPrompt(r, lastWriterLabel, lastWriterBlock, openListBefore, clarifyParts.join(' ')), {
+    const retryCall = await call(buildReviewPrompt(r, lastWriterLabel, lastWriterBlock, openListBefore, resolvedListBefore, retryNote), {
       agentType: 'reviewer',
       ...optModel(CONFIG.reviewModel, CONFIG.reviewEffort),
       label: `검수 ${r}/${MAX_REVIEW} (재확인) · ${INPUT.title}`,
@@ -796,17 +922,14 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
 
     // 재확인에서도 검수자 측 모순·누락만 반복되면 수정자 기회를 낭비하지 않고 일관되게 ABORTED 중단
     if (ev.ungroundedFail || ev.onlyReviewOmission) {
-      const omitDetail = [
-        ...(ev.missingAcIds.length ? [`누락 AC: ${ev.missingAcIds.join(', ')}`] : []),
-        ...(ev.dupAcIds.length ? [`중복 AC: ${ev.dupAcIds.join(', ')}`] : []),
-        ...(ev.unknownAcIds.length ? [`미등록 AC: ${ev.unknownAcIds.join(', ')}`] : []),
-        ...(ev.missingPrev.length ? [`누락 이전 지적: ${ev.missingPrev.join(', ')}`] : []),
-        ...(ev.dupPrevIds.length ? [`중복 이전 지적: ${ev.dupPrevIds.join(', ')}`] : []),
-      ].join(' / ')
+      const omitDetail = formatOmissionDetail(ev)
       trail.push({
         stage: 'review',
         round: r,
+        attempt: 2,
         verdict: 'FAIL',
+        checks_passed: rv.checks_passed,
+        ...(rv.preexisting_failures_only ? { preexisting_failures_only: true } : {}),
         ...(ev.ungroundedFail ? { ungrounded: true } : { omission: omitDetail }),
         summary: rv.summary,
       })
@@ -823,8 +946,10 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   trail.push({
     stage: 'review',
     round: r,
+    ...(retriedThisRound ? { attempt: 2 } : {}),
     verdict: ev.pass ? 'PASS' : 'FAIL',
     checks_passed: rv.checks_passed,
+    ...(!rv.checks_passed && ev.checksAcceptable ? { preexisting_failures_only: true } : {}),
     ac: `${Math.max(0, acMetCount)}/${INPUT.expectedAcIds.length}`,
     missing_ac: ev.missingAcIds.length,
     blocking: ev.blocking.length,
@@ -833,9 +958,10 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
     summary: rv.summary,
     ...(ev.overruledPass ? { overruled: '검수자 PASS가 판정 조건(AC 누락·차단 지적 등)과 모순되어 FAIL 처리' } : {}),
   })
+  const checkLogLabel = rv.checks_passed ? 'PASS' : ev.checksAcceptable ? '기존 레거시 실패 제외 PASS' : 'FAIL'
   log(
     `${INPUT.title}: 검수 ${r} ${ev.pass ? 'PASS' : 'FAIL'} ` +
-      `(검증 ${rv.checks_passed ? 'PASS' : 'FAIL'}, AC ${Math.max(0, acMetCount)}/${INPUT.expectedAcIds.length}, ` +
+      `(검증 ${checkLogLabel}, AC ${Math.max(0, acMetCount)}/${INPUT.expectedAcIds.length}, ` +
       `누락 AC ${ev.missingAcIds.length}, 차단 지적 ${ev.blocking.length}, 권고 ${ev.advisory.length})`
   )
 
@@ -853,6 +979,14 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   for (const p of ev.prevList) {
     if (p.status === 'RESOLVED') {
       openBlocking.delete(p.id)
+      const orig = everBlocking.get(p.id)
+      if (orig) {
+        everBlocking.set(p.id, {
+          ...orig,
+          resolvedRound: r,
+          resolvedEvidence: p.evidence || orig.resolvedEvidence || '',
+        })
+      }
     } else if (openBlocking.has(p.id)) {
       const cur = openBlocking.get(p.id)
       openBlocking.set(p.id, {
@@ -877,7 +1011,13 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
   }
 
   const mismatchReasons = []
-  if (!rv.checks_passed) mismatchReasons.push('검증 실패')
+  if (!ev.checksAcceptable) {
+    mismatchReasons.push(
+      ev.missingPreexistingEvidence
+        ? '기존 레거시 실패만 존재한다고 보고했으나 preexisting_failures 근거 목록이 비어 있음'
+        : '검증 실패'
+    )
+  }
   if (ev.missingAcIds.length) mismatchReasons.push(`판정 누락 AC: ${ev.missingAcIds.join(', ')}`)
   if (ev.dupAcIds.length) mismatchReasons.push(`중복 AC 판정: ${ev.dupAcIds.join(', ')}`)
   if (ev.unknownAcIds.length) mismatchReasons.push(`스펙에 없는 AC: ${ev.unknownAcIds.join(', ')}`)
@@ -900,7 +1040,7 @@ for (let r = 1; r <= MAX_REVIEW; r++) {
       ),
       ...ev.notMet.map((a) => `${a.id} [NOT_MET] ${a.evidence}`),
       ...ev.missingAcIds.map((id) => `${id} [판정 누락] 검수 ${r}에서 검증되지 않음`),
-      ...(rv.checks_passed ? [] : [`검증 실패: ${rv.checks_summary}`]),
+      ...(ev.checksAcceptable ? [] : [`검증 실패: ${rv.checks_summary}`]),
     ]
     return finish('FAILED', { summary: rv.summary, advisories: advisoryStrings, remaining })
   }

@@ -1,0 +1,22 @@
+{
+  "name": "claude-code-harness-template",
+  "version": "1.0.0",
+  "private": true,
+  "description": "애자일 팀용 경량 2-트랙 Claude Code 하네스 설치기 (.claude/, CLAUDE.md)",
+  "type": "module",
+  "bin": {
+    "claude-code-harness-template": "./bin/install.mjs"
+  },
+  "files": [
+    "bin/install.mjs",
+    ".claude/PROJECT.md",
+    ".claude/settings.json",
+    ".claude/agents/*.md",
+    ".claude/workflows/dev.js",
+    "CLAUDE.md",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
