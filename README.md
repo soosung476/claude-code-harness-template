@@ -1,0 +1,100 @@
+# Harness Prototype — 애자일 팀용 2-트랙 Claude 오케스트레이션
+
+팀이 같은 Git 저장소에서 충돌 없이 함께 사용할 수 있도록 설계한 **경량 2-트랙 Claude Code 하네스**입니다.  
+무거운 훅 가드·로컬 Git 스냅샷·순차 태스크 채번 없이, 핵심 가치인 **「역할 분리 + 1회용 세션 + 적대적 검수 루프」**만 추출했습니다.
+
+---
+
+## 핵심 개념: 2-트랙 운영
+
+| 구분 | Track 1 — 일상 대화형 (기본) | Track 2 — `dev` 워크플로 (Opt-in) |
+|---|---|---|
+| **언제 쓰나** | 탐색, Spike, 프로토타이핑, UI 조정, 간단한 버그/오타 수정, PR 리뷰 피드백 반영 | AC(완료 기준)가 정리된 기능 구현, 핵심 비즈니스 로직, 복잡한 버그 수정, 리팩터링 |
+| **방식** | 일반 Claude Code처럼 리드(메인 세션)가 직접 빠르게 수정·대화 | 리드가 스펙/AC 정리 → `developer` → `reviewer` → `fixer` (매 단계 새 1회용 세션) |
+| **가드 차단** | `.claude/` 엔진 파일 편집 차단 (일반 코드는 빠른 이터레이션 우선) | `reviewer`의 편집 도구(`Write`·`Edit`·`NotebookEdit`) 차단 + `permissionMode: default` 고정, `.claude/` 엔진·로컬 설정 파일 편집(`Edit`/`Write`) 차단, `--fix`/`--write`/`-u` 등 변조 플래그 `ask` 확인 |
+| **결과물** | 즉시 수정된 코드 | 검증된 코드 + AC 검증표 + PR 본문용 요약(`pr_summary`) |
+
+---
+
+## 파일 구성 (총 10개, 외부 스크립트 의존성 없음)
+
+```text
+.
+├── CLAUDE.md                     # 메인 세션(리드)용 2-트랙 운영 가이드
+├── README.md                     # 팀 온보딩·적용 가이드 (이 문서)
+├── .gitattributes                # macOS/Linux/Windows 줄바꿈(LF) 통일
+├── .gitignore                    # 개인 설정(.claude/settings.local.json) 무시
+└── .claude/
+    ├── PROJECT.md                # 팀이 관리하는 프로젝트 스택·검증 명령·코딩 규약
+    ├── settings.json             # 읽기 git + 구체적 검증 스크립트 허용, 변조 플래그(--fix/--write/-u) ask, .claude/ 편집·배포·위험 git 명령 deny
+    ├── workflows/
+    │   └── dev.js                # 개발 → 검수 → 수정 오케스트레이터 (JSON 핸드오프)
+    └── agents/
+        ├── developer.md          # 구현 + 테스트·린트 실행 (1회용)
+        ├── reviewer.md           # 편집 도구 차단 + 적대적 검수 (1회용)
+        └── fixer.md              # blocker/major 지적 해결 + 회귀 테스트 (1회용)
+```
+
+---
+
+## 팀 협업 충돌 방지 설계
+
+1. **태스크 기록 파일을 Git에 남기지 않음**: 단계 간 핸드오프는 `dev.js`가 구조화 출력(JSON)으로 직접 전달하고, 최종 결과는 `pr_summary` 마크다운으로 반환해 **PR 본문**에 붙입니다. 태스크 ID 충돌, `INDEX.md` 충돌, 대용량 로그 유출이 없습니다.
+2. **로컬 전용 Git 스냅샷 미사용**: `base_ref` 지정 시 `git merge-base <base_ref> HEAD`로 분기 기준을 구한 뒤 `git diff <기준커밋>`으로 비교하므로, 작업 중 `main`이 앞서 나가도 무관한 커밋이 섞이지 않고 브랜치·`git worktree`·팀원 간 공유에서도 깨지지 않습니다.
+3. **`.claude/PROJECT.md` 자동 수정 금지**: 하위 에이전트가 프로젝트 기억 파일을 매번 수정하지 않고 변경 권장만 보고하므로 동시 PR 머지 충돌을 막습니다.
+4. **OS·플랜 중립**: Python/Bash 전용 가드 스크립트가 없어 macOS/Linux/Windows 모두 동일하게 동작하며, 모델도 하드코딩하지 않아 팀원별 플랜/엔터프라이즈(Bedrock·Vertex·API) 환경을 자동 상속합니다.
+5. **애자일 판정 기준**: `blocker`·`major`만 통과를 차단하고, `minor`·`nit`은 참고 권고사항(`advisories`)으로만 남겨 사소한 지적으로 인한 핑퐁을 줄입니다.
+
+---
+
+## 시작하기 (템플릿 사용 또는 기존 프로젝트 적용)
+
+### 새 프로젝트로 바로 시작 (GitHub Template)
+1. 이 저장소 상단의 **`Use this template` → `Create a new repository`** 버튼으로 새 저장소를 생성합니다.
+2. 클론 후 `.claude/PROJECT.md`에 프로젝트 스택·검증 명령·코딩 규약을 채우고 커밋합니다.
+
+### 기존 팀 프로젝트에 적용하기 (4단계)
+
+1. **파일 복사**: 이 저장소의 `.claude/`, `CLAUDE.md`를 팀 프로젝트 루트로 복사합니다. (`.gitignore`에는 `.claude/settings.local.json` 한 줄만 추가)
+   - **`.gitattributes` 주의**: 이미 CRLF 파일이 섞인 기존 프로젝트에 `* text=auto eol=lf`를 바로 넣으면 다음 커밋에서 대량의 줄바꿈 diff가 생길 수 있습니다. 기존 프로젝트에서는 별도의 줄바꿈 정규화 커밋으로 적용하거나 `.gitattributes` 복사를 건너뛰세요.
+2. **`.claude/PROJECT.md` 및 `.claude/settings.json` 맞추기**:
+   - `.claude/PROJECT.md`에 기술 스택, 비대화형 검증 명령(예: `pnpm vitest run`, `pytest -q`), 코딩 규약을 적고 커밋합니다.
+   - 프로젝트 전용 스크립트(예: `pnpm run test:unit`)가 필요하다면 `.claude/PROJECT.md`에 적은 **구체적 스크립트 이름만** `.claude/settings.json`의 `permissions.allow`에 추가하세요. `npm run *`, `pnpm run *`, `bun run *` 같은 광범위한 허용은 `deploy`·`release`·`db:reset`이나 임의 파일 실행까지 열어주므로 피합니다.
+   - 사내 인프라·서버 배포 명령(예: `kubectl apply`, `terraform apply`, `serverless deploy`)은 팀 정책에 맞게 `permissions.deny`에 추가하세요.
+3. **(선택) `dev.js` 상단 `CONFIG` 조정**: 팀 정책에 따라 최대 수정 횟수(`maxFix`, 0~3)나 단계별 모델/effort를 필요할 때만 지정합니다.
+4. **팀 도입 필수 체크리스트 (원격 CI + `CODEOWNERS`)**:
+   - **원격 CI 필수 연동**: 이 경량 하네스는 로컬 테스트 통과를 기계적으로 검증하는 게이트를 두지 않고, Track 1은 검수 단계 자체가 없습니다. 반드시 GitHub Actions 등 원격 CI에서 **① 테스트·린트·타입체크·빌드 실행**과 **② 테스트 삭제, `.skip`/`.only`, 억제 주석, 비밀키 노출 등 위생 검사**를 머지 필수 체크로 설정하세요.
+   - **`CODEOWNERS` 설정**: 에이전트 정의와 워크플로가 PR로 무단 변경되지 않도록 `.github/CODEOWNERS`로 승인자를 지정하세요.
+
+```text
+# .github/CODEOWNERS 예시
+/.claude/agents/       @harness-maintainers
+/.claude/workflows/    @harness-maintainers
+/.claude/settings.json @harness-maintainers
+/CLAUDE.md             @harness-maintainers
+```
+
+## 안전장치의 범위와 한계
+
+- 이 프로토타입은 **도입 마찰을 줄이기 위해 `PreToolUse` 훅 가드를 뺀 경량 구성**입니다.
+- `settings.json`의 `deny` 규칙으로 프로젝트 루트 기준 `/.claude/agents/**`, `/.claude/workflows/**`, `/.claude/settings.json`, `/.claude/settings.local.json`에 대한 `Edit`/`Write` 도구를 차단해 개발 에이전트가 검수자 정의나 로컬 권한 설정을 변조하는 것을 방지합니다.
+  - 전역 `deny` 규칙이므로 Track 1 메인 세션에서도 Claude가 위 `.claude/` 엔진 파일을 직접 수정할 수 없습니다. 하네스 자체를 유지보수할 때는 에디터로 직접 편집하거나 일시적으로 조정한 뒤 PR로 리뷰받으세요.
+- `reviewer`는 `Write`·`Edit`·`NotebookEdit`이 차단되고 `permissionMode: default`로 고정되어 메인 세션의 `acceptEdits` 모드를 상속하지 않으며, `--fix`/`--write`/`-u` 등 작업 트리를 바꾸는 검증 플래그도 `permissions.ask`로 승인을 요구합니다. 다만 테스트 실행을 위해 `Bash`는 열려 있으므로 **`Bash`를 통한 파일 수정·쓰기 `git` 금지는 여전히 프롬프트 규약에 의존**합니다(특히 메인 세션을 `bypassPermissions` 모드로 실행하면 `reviewer`에도 우회가 적용될 수 있습니다).
+- `settings.json`의 `Bash` `deny` 규칙은 패키지 레지스트리 배포와 `git push --force`/`reset --hard`/`clean -f` 같은 파괴적 명령에 대한 **실수 방지용 패턴**이며, 완전한 보안 샌드박스가 아닙니다. 강제 차단이 꼭 필요한 조직에서는 별도 `PreToolUse` 가드 훅과 원격 CI 보호 규칙을 병행하세요.
+
+---
+
+## 사용 예시
+
+- **Track 1 (그냥 말하기)**:
+  > "로그인 버튼 여백 좀 줄여주고, PR 리뷰에 달린 변수명 오타 고쳐줘."
+- **Track 2 (워크플로 요청)**:
+  > "쿠폰 만료 검증 로직을 `dev` 워크플로로 구현해줘. 만료 시각 경계값과 중복 사용 차단까지 검증해야 해."
+
+---
+
+## 권장 Git 작업 흐름 (Track 2)
+
+1. 작업 트리가 깨끗한 상태(`git status`에 무관한 미커밋 변경 없음)에서 새 피처 브랜치를 생성합니다. (`git checkout -b feat/coupon-expiry`)
+2. 메인 세션과 요구사항·AC를 합의한 뒤 `dev` 워크플로를 실행합니다. (실행 중에는 `pull`/`rebase`를 피합니다.)
+3. `PASSED` 결과를 확인하고, 반환된 `pr_summary`를 참고해 커밋·PR을 올립니다. (최종 품질 검증은 팀의 원격 CI와 함께 맞춥니다.)

@@ -1,0 +1,9 @@
+# 크로스플랫폼(macOS/Linux/Windows) 줄바꿈 일관성 유지
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
