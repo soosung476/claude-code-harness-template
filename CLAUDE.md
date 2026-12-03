@@ -34,7 +34,7 @@
    - `out_of_scope`: 이번에 건드리지 않을 범위
    - `base_ref` (선택): 현재 브랜치 기준점(예: `HEAD` 또는 `main`)
    - `verify_commands` (선택): 이번 작업에서 반드시 돌려야 할 테스트·린트 명령 (`.claude/PROJECT.md`에 없는 경우 보충)
-2. **워크플로 실행**: `Workflow({name: "dev", args: { ... }})`를 호출하고 완료를 기다린다.
+2. **워크플로 실행**: `Workflow({name: "dev", args: { ... }})`를 위 항목을 담은 **객체**로 호출하고 완료를 기다린다(문자열 스펙은 받지 않는다). 목록 항목은 배열로 넘기며, AC는 `"AC-1: ..."`처럼 ID를 적거나 ID 없이 적으면 순서대로 번호가 붙는다.
    - 실행 중인 파이프라인에 개입하지 않고, 하위 세션을 이어 쓰지 않는다(매 단계 새 1회용 세션).
    - 큰 요청은 독립적으로 검증 가능한 작은 스토리 단위로 쪼개 순서대로 실행한다.
 3. **결과 보고**:
@@ -47,5 +47,5 @@
 ## 팀 협업 Git 규약
 - Track 2 실행 전에는 **깨끗한 작업 트리(미커밋 변경 없음) + 작업 전용 피처 브랜치**에서 시작하고, 실행 중에는 `pull`·`rebase`·`merge`를 피한다(무관한 변경이 섞이면 검수자가 "범위 밖 변경"으로 `FAIL` 처리할 수 있음). 이전 커밋과 합쳐 검수해야 할 때만 `base_ref`를 지정한다.
 - 하위 에이전트(`developer`·`reviewer`·`fixer`)는 프롬프트 규약상 읽기 전용 `git` 명령만 사용한다. 에이전트 정의의 `permissionMode`는 메인 세션이 `default`·`dontAsk`일 때만 적용되고, 메인 세션이 `acceptEdits`·`auto`·`bypassPermissions`이면 하위 에이전트도 그 모드로 실행된다(`reviewer`의 편집 도구는 `disallowedTools`로 빠져 있어 모드와 무관). 커밋·브랜치 전환·PR 생성은 메인 세션 또는 사용자가 직접 한다.
-- `git stash`(쓰기)·`git restore` 등 위험 `git` 명령은 `.claude/settings.json`에서 세션 전체에 차단되어 있다. 메인 세션에서 꼭 필요하면 사용자에게 `! git stash`처럼 직접 실행하도록 안내하고, 스테이징 해제는 `git reset -- <파일>`을 쓴다.
+- `git push --force`·`reset --hard`·`clean -f`·`checkout -- .` 같은 파괴적 `git` 명령은 `.claude/settings.json`에서 세션 전체에 차단되어 있다. `git stash`(쓰기)·`git restore`는 사용자 확인 후 실행된다.
 - `.claude/PROJECT.md`는 팀이 PR로 관리한다(하위 에이전트가 임의로 덮어쓰지 않음).
