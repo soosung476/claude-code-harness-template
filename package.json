@@ -1,8 +1,8 @@
 {
   "name": "claude-code-harness-template",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "애자일 팀용 경량 2-트랙 Claude Code 하네스 설치기 (.claude/, CLAUDE.md)",
+  "description": "애자일 팀용 경량 2-트랙 Claude Code 하네스 설치기 — 리드 주도 explorer → 병렬 developer → 블라인드 reviewer → fixer (.claude/, CLAUDE.md)",
   "type": "module",
   "scripts": {
     "test": "node --test"
