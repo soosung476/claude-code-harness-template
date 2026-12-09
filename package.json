@@ -4,6 +4,9 @@
   "private": true,
   "description": "애자일 팀용 경량 2-트랙 Claude Code 하네스 설치기 (.claude/, CLAUDE.md)",
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "bin": {
     "claude-code-harness-template": "./bin/install.mjs"
   },
