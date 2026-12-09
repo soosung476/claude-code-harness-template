@@ -1,6 +1,6 @@
 # 프로젝트 컨텍스트 (PROJECT)
 
-<!-- 메인 세션과 하위 에이전트(developer · reviewer · fixer)가 작업 전에 함께 읽습니다.
+<!-- 메인 세션과 하위 에이전트(explorer · developer · reviewer · fixer)가 작업 전에 함께 읽습니다.
      팀원 간 머지 충돌을 막기 위해 하위 에이전트는 이 파일을 직접 수정하지 않습니다.
      스택·명령·규약이 바뀌면 담당자가 PR에서 함께 갱신해 주세요. -->
 
@@ -19,7 +19,7 @@
 - `.claude/`, `CLAUDE.md`: Claude 오케스트레이션 설정 (제품 코드 아님)
 
 ## 검증 명령
-<!-- developer·fixer·reviewer가 이 명령을 그대로 실행합니다. CI와 동일하게 맞추세요.
+<!-- developer·fixer·reviewer가 이 명령을 그대로 실행하고, explorer가 지도에 인용합니다. CI와 동일하게 맞추세요.
      워치 모드가 기본인 도구는 비대화형 명령(예: `pnpm vitest run`, `npx jest --ci`, `pytest -q`)으로 적고,
      커스텀 스크립트는 `npm run *` 같은 와일드카드 대신 스크립트 이름을 정확히 명시해
      `.claude/settings.json`의 permissions.allow에도 추가하세요 (예: `Bash(pnpm run test:unit)`). -->

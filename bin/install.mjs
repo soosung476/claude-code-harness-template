@@ -8,6 +8,7 @@ const __dirname = path.dirname(__filename)
 const TEMPLATE_ROOT = path.resolve(__dirname, '..')
 
 const ENGINE_FILES = [
+  '.claude/agents/explorer.md',
   '.claude/agents/developer.md',
   '.claude/agents/reviewer.md',
   '.claude/agents/fixer.md',
