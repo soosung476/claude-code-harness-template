@@ -178,6 +178,22 @@ test('args가 객체가 아니거나 stage가 잘못되면 에이전트를 부�
   const b = await run({ ...ARGS, stage: 'deploy' }, [])
   assert.equal(b.result.status, 'ERROR')
   assert.match(b.result.error, /stage/)
+  const c = await run('[1, 2]', [])
+  assert.match(c.result.error, /객체/, 'JSON이어도 객체가 아니면 ERROR')
+})
+
+test('스킬 경로처럼 args가 JSON 문자열로 와도 객체로 풀어 실행하고, 이어서 호출할 때도 같다', async () => {
+  const { result } = await run(JSON.stringify({ ...ARGS, max_fix: 1 }), [
+    { type: 'developer', respond: devDone() },
+    { type: 'reviewer', label: BLIND, respond: review({ findings: [finding('major', '경계값')], ac: acMap(AC) }) },
+  ])
+  assert.equal(result.status, 'NEEDS_FIX')
+  const next = await run(JSON.stringify({ stage: 'fix', state: result.state, assignments: [{ items: ['R1-1'], tier: 'light' }] }), [
+    { type: 'fixer', respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.equal(next.result.status, 'PASSED')
 })
 
 test('AC가 없거나 ID가 중복되면 ERROR', async () => {
@@ -330,8 +346,8 @@ test('minor·nit은 통과를 막지 않고 권고로 남는다', async () => {
     { type: 'reviewer', respond: review({ findings: [finding('minor', '이름'), finding('nit', '공백')] }) },
   ])
   assert.equal(result.status, 'PASSED')
-  assert.match(result.advisories[0], /^R1-1 \[minor\]/)
-  assert.match(result.advisories[1], /^R1-2 \[nit\]/)
+  assert.match(result.pr_summary, /참고 권고사항[\s\S]*\n- R1-1 \[minor\][\s\S]*\n- R1-2 \[nit\]/)
+  assert.equal(result.advisories, undefined, '최종 결과의 권고는 pr_summary 한곳에만 둔다')
 })
 
 test('차단 지적이 있으면 리드에게 열린 항목과 state를 돌려준다', async () => {
@@ -398,7 +414,8 @@ test('리드가 배정한 등급으로 병렬 수정 → 블라인드 검수 + �
   assert.doesNotMatch(vf.prompt, /DISPUTED 근거|FIXED 근거|수정자만 아는 요약/, '재확인 검수자는 수정자의 조치 설명을 받지 않는다')
   const at = (e) => events.findIndex((x) => x.startsWith(e))
   assert.ok(at('start:재확인') > at('end:검수'), '같은 작업 트리에서 두 검수자는 차례로 실행한다')
-  assert.equal(result.reports.find((r) => r.id === 'F1-2').resolutions['R1-2'].action, 'DISPUTED', '반박은 리드에게 간다')
+  assert.equal(result.reports.find((r) => r.id === 'F1-2').disputed['R1-2'], 'R1-2 DISPUTED 근거', '반박은 리드에게 간다')
+  assert.equal(result.reports.find((r) => r.id === 'F1-1').disputed, undefined, 'FIXED 설명은 리드 결과에도 싣지 않는다')
 
   assert.equal(result.status, 'PASSED')
   assert.equal(result.round, 2)
@@ -496,7 +513,7 @@ test('해결된 지적이 회귀하면 다시 차단하고, 마지막 라운드�
   assert.equal(result.fixes_used, 2)
   assert.equal(result.remaining.length, 1)
   assert.match(result.remaining[0], /^R1-1 \[blocker\] 경계값 .*\[라운드 3 UNRESOLVED/)
-  assert.equal(result.work_summaries.length, 3)
+  assert.equal(result.pr_summary.match(/^- \[(구현|수정) /gm).length, 3, '작업 경과는 pr_summary에 모인다')
   assert.equal(result.state.kind, 'final', '남은 것이 차단 지적뿐이면 면제 전용 state를 준다')
 
   // 마지막 라운드: 배정은 막고 오탐 면제만 허용한다.
@@ -514,8 +531,12 @@ test('수정 에이전트가 중단되면 ABORTED이고, 같은 state로 다시 
   const args = { stage: 'fix', state: prev.state, assignments: [{ items: ['R1-1'], tier: 'standard' }] }
   const { result } = await run(args, [{ type: 'fixer', respond: null }])
   assert.equal(result.status, 'ABORTED')
-  assert.deepEqual(result.ac_results, [])
-  assert.deepEqual(result.state, prev.state)
+  assert.equal(result.ac_results, undefined)
+  const { checksum: _a, stale, ...rest } = result.state
+  const { checksum: _b, ...before } = prev.state
+  assert.deepEqual(rest, before, '열린 항목·수정 횟수·이력은 그대로다')
+  assert.equal(stale, true, '중단된 수정 뒤의 state는 stale로 표시된다')
+  assert.equal(result.open_items, undefined, 'lead 방식에서는 리드가 이미 열린 항목을 안다')
   assert.match(result.next, /같은 배정으로 fix를 다시/)
 
   const retry = await run({ ...args, state: result.state }, [
@@ -542,7 +563,7 @@ test('PREEXISTING_ONLY와 근거가 있으면 통과하고 PR 요약에 남는�
     { type: 'reviewer', respond: review({ checks: 'PREEXISTING_ONLY', preexisting: ['src/legacy.ts:3 타입 오류 (이번 diff와 무관)'] }) },
   ])
   assert.equal(result.status, 'PASSED')
-  assert.deepEqual(result.preexisting_failures, ['src/legacy.ts:3 타입 오류 (이번 diff와 무관)'])
+  assert.match(result.pr_summary, /- src\/legacy\.ts:3 타입 오류 \(이번 diff와 무관\)/)
   assert.match(result.pr_summary, /제외된 기존 레거시 검증 실패/)
 })
 
@@ -574,7 +595,7 @@ test('단계를 거치며 PROJECT.md 갱신 권장과 변경 파일을 모은다
     { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
   ])
   assert.deepEqual(result.changed_files, ['src/coupon.ts', 'src/coupon.test.ts', 'src/errors.ts'])
-  assert.deepEqual(result.project_md_updates, ['테스트 명령을 pnpm vitest run으로'])
+  assert.match(result.pr_summary, /PROJECT\.md` 갱신 권장\n- 테스트 명령을 pnpm vitest run으로$/)
 })
 
 // ---------------------------------------------------------------- Fable 점검에서 찾은 시나리오
@@ -654,7 +675,10 @@ test('워커가 중단되면 state로 남은 작업만 이어서 실행하고, �
   assert.match(api.prompt, /이전 시도가 중단되거나 막혀 다시 실행된다/)
   assert.equal(result.status, 'PASSED')
   assert.deepEqual(result.changed_files, ['src/coupon.ts', 'src/coupon.test.ts', 'src/messages.ts', 'src/api.ts'])
-  assert.deepEqual(result.plan.map((p) => `${p.id}:${p.status}`), ['CORE:DONE', 'MSG:DONE', 'API:ABORTED', 'API:DONE'])
+  assert.deepEqual(
+    [...result.pr_summary.matchAll(/^\| 구현 \| (\w+) \| [^|]+ \| (\w+) \|/gm)].map((m) => `${m[1]}:${m[2]}`),
+    ['CORE:DONE', 'MSG:DONE', 'API:ABORTED', 'API:DONE']
+  )
 })
 
 test('검수 에이전트가 중단되면 state로 검수만 다시 실행한다 (build·fix 모두)', async () => {
@@ -816,4 +840,385 @@ test('state 종류와 stage가 맞지 않거나 state가 없으면 원인을 알
     assert.equal(result.status, 'ERROR', JSON.stringify({ stage: args.stage, kind: args.state?.kind }))
     assert.match(result.error, re)
   }
+})
+
+// ---------------------------------------------------------------- 리드 컨텍스트 절약
+test('중간 결과에는 누적 기록을 싣지 않고, 보고는 리드 판단에 필요한 필드만 담는다', async () => {
+  const { result } = await run(ARGS, [
+    {
+      type: 'developer',
+      respond: devDone(AC, {
+        ac_proofs: { 'AC-1': { status: 'MET', proof: 'ok' }, 'AC-2': { status: 'NOT_MET', proof: '동시성 테스트 미작성' } },
+        checks_run: [...PASSING_CHECKS, { command: 'pnpm lint', result: 'FAIL', summary: '2 errors' }],
+        handoff_notes: '내부 인계',
+        assumptions: ['UTC 기준'],
+      }),
+    },
+    { type: 'reviewer', respond: review({ findings: [finding('major', '오류 경로'), finding('minor', '이름')] }) },
+  ])
+  assert.equal(result.status, 'NEEDS_FIX')
+  for (const key of ['plan', 'work_summaries', 'changed_files', 'ac_results', 'advisories', 'project_md_updates', 'waived']) {
+    assert.equal(result[key], undefined, `중간 결과에 ${key}가 없다`)
+  }
+  assert.deepEqual(Object.keys(result.reports[0]).sort(), ['ac_not_met', 'assumptions', 'changed_files', 'failed_checks', 'id', 'status', 'summary', 'tier', 'title'])
+  assert.deepEqual(result.reports[0].ac_not_met, ['AC-2: 동시성 테스트 미작성'])
+  assert.deepEqual(result.reports[0].failed_checks, ['pnpm lint: 2 errors'])
+  assert.equal(result.state.advisories[0].evidence, undefined, 'state의 권고에는 근거 원문을 담지 않는다')
+  assert.deepEqual(result.state.history.changed_files, ['src/coupon.ts', 'src/coupon.test.ts'], '누적 기록은 state에 있다')
+})
+
+test('수정 뒤에도 열린 항목에는 직전 배정 등급(prev_tier)이 붙는다', async () => {
+  const prev = await needsFixState([finding('major', '오류 경로')])
+  const { result } = await run({ stage: 'fix', state: prev.state, assignments: [{ items: ['R1-1'], tier: 'light' }] }, [
+    { type: 'fixer', respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+  ])
+  assert.equal(result.status, 'NEEDS_FIX')
+  assert.equal(result.open_items[0].prev_tier, 'light')
+  assert.deepEqual(result.state.item_tiers, { 'R1-1': 'light' })
+})
+
+test('다른 버전의 state는 원인을 알려 주고 거부한다', async () => {
+  const prev = await needsFixState([finding('major', '오류 경로')])
+  const { result } = await run({ stage: 'fix', state: { ...prev.state, v: 1 }, assignments: [{ items: ['R1-1'], tier: 'light' }] }, [])
+  assert.equal(result.status, 'ERROR')
+  assert.match(result.error, /다른 버전/)
+})
+
+// ---------------------------------------------------------------- 자동 배정 (fix_policy "auto")
+const at = (f, location) => ({ ...f, location })
+const AUTO_TASKS = [
+  { id: 'CORE', title: '검증 로직', tier: 'light', files: ['src/core'], acceptance_criteria: ['AC-1'] },
+  { id: 'UI', title: '화면', tier: 'light', files: ['src/ui'], acceptance_criteria: ['AC-2'] },
+]
+const autoBuild = (reviewResponse) => [
+  { type: 'developer', label: /CORE/, respond: devDone(['AC-1'], { changed_files: ['src/core/a.ts'] }) },
+  { type: 'developer', label: /UI/, respond: devDone(['AC-2'], { changed_files: ['src/ui/b.ts'] }) },
+  { type: 'reviewer', label: /^검수 1/, respond: reviewResponse },
+]
+
+test('fix_policy는 lead·auto만 받는다', async () => {
+  const { result } = await run({ ...ARGS, fix_policy: 'robot' }, [])
+  assert.equal(result.status, 'ERROR')
+  assert.match(result.error, /fix_policy/)
+})
+
+test('auto: 담당 작업별로 병렬 배정하고, 다시 열린 항목은 한 단계 올려 끝까지 이어 간다', async () => {
+  const { result, calls, events } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto' }, [
+    ...autoBuild(
+      review({
+        findings: [at(finding('blocker', '경계값'), 'src/core/a.ts:10'), at(finding('major', '문구'), 'src/ui/b.ts:3')],
+        ac: { ...acMap(['AC-1']), 'AC-2': { status: 'NOT_MET', evidence: '빈 화면' } },
+      })
+    ),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'DISPUTED' }), { changed_files: [] }) },
+    { type: 'fixer', label: /F1-2/, respond: fix(resolutions({ 'R1-2': 'FIXED' }), { changed_files: ['src/ui/b.ts'] }) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: /^재확인 2/, respond: verify({ 'R1-1': 'UNRESOLVED', 'R1-2': 'RESOLVED' }) },
+    { type: 'fixer', label: /F2-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' }), { changed_files: ['src/core/a.ts'] }) },
+    { type: 'reviewer', label: /^검수 3/, respond: review() },
+    { type: 'reviewer', label: /^재확인 3/, respond: verify({ 'R1-1': 'RESOLVED', 'R1-2': 'RESOLVED' }) },
+  ])
+  // 1차: CORE 영역의 blocker는 light 작업이라도 standard 이상, UI 영역의 major와 UI가 맡은 AC-2는 light로 함께 묶인다.
+  const f11 = callOf(calls, /F1-1/)
+  const f12 = callOf(calls, /F1-2/)
+  assert.deepEqual([f11.opts.model, f11.opts.effort], ['opus', 'medium'])
+  assert.deepEqual([f12.opts.model, f12.opts.effort], ['sonnet', 'high'])
+  assert.match(f11.prompt, /담당 파일·디렉터리: `src\/core`/)
+  assert.match(f12.prompt, /담당 파일·디렉터리: `src\/ui`[\s\S]*R1-2[\s\S]*AC-2: 같은 쿠폰을/)
+  const s11 = events.indexOf('start:수정 1/2 · F1-1 (standard)')
+  const s12 = events.indexOf('start:수정 1/2 · F1-2 (light)')
+  assert.ok(s11 >= 0 && s12 >= 0 && s12 < events.indexOf('end:수정 1/2 · F1-1 (standard)'), '서로 다른 영역의 배정은 동시에 실행된다')
+  // 2차: 다시 열린 R1-1은 한 단계 올려(standard → heavy) 이전 조치와 함께 배정된다.
+  const f21 = callOf(calls, /F2-1/)
+  assert.deepEqual([f21.opts.model, f21.opts.effort], ['opus', 'high'])
+  assert.match(f21.prompt, /이전 수정 시도 \(F1-1 · DISPUTED\): R1-1 DISPUTED 근거/)
+  assert.match(f21.prompt, /담당 파일·디렉터리: \(지정 없음 — 스펙 전체\)/, '다시 열린 항목은 담당 범위를 넓힌다')
+  const blinds = calls.filter((c) => /^검수/.test(c.opts.label)).map((c) => c.prompt)
+  assert.equal(blinds.length, 3)
+  assert.ok(blinds.every((b) => b === blinds[0]), 'auto에서도 블라인드 검수 프롬프트는 라운드와 관계없이 같다')
+  assert.doesNotMatch(callOf(calls, /^재확인 2/).prompt, /DISPUTED 근거/, '자동 배정에서도 재확인 검수자는 수정자 설명을 받지 않는다')
+
+  assert.equal(result.status, 'PASSED')
+  assert.equal(result.fix_policy, 'auto')
+  assert.equal(result.state, undefined)
+  assert.equal(result.fixes_used, 2)
+  assert.deepEqual(result.trail.filter((t) => t.stage === 'auto-assign').map((t) => t.assignments), [
+    ['F1-1 standard: R1-1', 'F1-2 light: R1-2, AC-2'],
+    ['F2-1 heavy: R1-1'],
+  ])
+  assert.deepEqual(result.reports.filter((r) => r.auto).map((r) => r.id), ['F1-1', 'F1-2', 'F2-1'])
+  assert.equal(result.reports.find((r) => r.id === 'F1-1').disputed['R1-1'], 'R1-1 DISPUTED 근거')
+  assert.match(result.pr_summary, /\| 수정 2 \| F2-1 \| heavy \(opus · high\) \| DONE \| R1-1 \(자동 배정\) \|/)
+})
+
+test('auto: 담당 작업을 정할 수 없는 항목이 있으면 수정자 하나에 모두 맡긴다', async () => {
+  const { calls } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto', max_fix: 1 }, [
+    ...autoBuild(
+      review({
+        checks: 'FAIL',
+        findings: [at(finding('major', '문구'), 'src/ui/b.ts:3'), at(finding('major', '설정'), 'config/app.yml:1')],
+      })
+    ),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED', 'R1-2': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: /^재확인 2/, respond: verify({ 'R1-1': 'RESOLVED', 'R1-2': 'RESOLVED' }) },
+  ])
+  const f = callOf(calls, /F1-1/)
+  assert.match(f.opts.label, /\(standard\)/, '담당을 정할 수 없는 항목은 defaultTier')
+  assert.match(f.prompt, /담당 파일·디렉터리: \(지정 없음 — 스펙 전체\)/)
+  assert.match(f.prompt, /R1-1[\s\S]*R1-2[\s\S]*실패한 검증/)
+})
+
+test('auto: 수정자가 중단되면 state만 넘겨 다시 자동 배정하고, 면제를 함께 넘길 수 있다', async () => {
+  const steps = autoBuild(
+    review({ findings: [at(finding('major', '경계값'), 'src/core/a.ts:10'), at(finding('major', '문구'), 'src/ui/b.ts:3')] })
+  )
+  const { result: aborted } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto' }, [
+    ...steps,
+    { type: 'fixer', label: /F1-1/, respond: null },
+    { type: 'fixer', label: /F1-2/, respond: fix(resolutions({ 'R1-2': 'FIXED' })) },
+  ])
+  assert.equal(aborted.status, 'ABORTED')
+  assert.match(aborted.next, /stage: "fix", state: <이 결과의 state 그대로> \}/)
+  assert.deepEqual(aborted.state.item_tiers, {}, '중단된 배정은 등급 이력에 남기지 않는다')
+
+  const { result, calls } = await run({ stage: 'fix', state: aborted.state, waive: [{ id: 'R1-2', reason: '오탐 확인' }] }, [
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.match(callOf(calls, /F1-1/).opts.label, /\(light\)/, '중단 뒤 재배정은 등급을 올리지 않는다')
+  assert.equal(calls.filter((c) => c.opts.agentType === 'fixer').length, 1)
+  assert.equal(result.status, 'PASSED')
+  assert.deepEqual(result.waived.map((w) => w.id), ['R1-2'])
+})
+
+test('auto: 수정 횟수를 다 쓰면 FAILED이고, 남은 오탐은 리드가 면제할 수 있다', async () => {
+  const { result } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto', max_fix: 1 }, [
+    ...autoBuild(review({ findings: [at(finding('major', '경계값'), 'src/core/a.ts:10')] })),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'DISPUTED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+  ])
+  assert.equal(result.status, 'FAILED')
+  assert.equal(result.state.kind, 'final')
+  const assign = await run({ stage: 'fix', state: result.state }, [])
+  assert.equal(assign.result.status, 'ERROR', 'final state에서는 자동 배정도 하지 않는다')
+  const waived = await run({ stage: 'fix', state: result.state, waive: [{ id: 'R1-1', reason: '재현 불가' }] }, [])
+  assert.equal(waived.result.status, 'PASSED')
+})
+
+test('auto: 여러 작업이 같은 영역을 맡았으면 그중 가장 높은 등급으로, 수정자 하나에 맡긴다', async () => {
+  const tasks = [
+    { id: 'BASE', title: '기반', tier: 'light', files: ['src/shared'], acceptance_criteria: ['AC-1'] },
+    { id: 'TX', title: '트랜잭션', tier: 'heavy', files: ['src/shared'], depends_on: ['BASE'], acceptance_criteria: ['AC-2'] },
+  ]
+  const { calls } = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 1 }, [
+    { type: 'developer', label: /BASE/, respond: devDone(['AC-1']) },
+    { type: 'developer', label: /TX/, respond: devDone(['AC-2']) },
+    { type: 'reviewer', label: BLIND, respond: review({ findings: [at(finding('major', '잠금 순서'), 'src/shared/lock.ts:5')] }) },
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  const f = callOf(calls, /F1-1/)
+  assert.match(f.opts.label, /\(heavy\)/)
+  assert.match(f.prompt, /담당 파일·디렉터리: \(지정 없음 — 스펙 전체\)/)
+})
+
+test('auto: 검수자가 위치를 백틱·따옴표·#L 형식으로 적어도 담당 작업을 찾는다', async () => {
+  const { calls } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto', max_fix: 1 }, [
+    ...autoBuild(
+      review({
+        findings: [at(finding('major', '경계값'), '`src/core/a.ts:10`'), at(finding('major', '문구'), '"src/ui/b.ts" (L3)')],
+        ac: acMap(AC),
+      })
+    ),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'fixer', label: /F1-2/, respond: fix(resolutions({ 'R1-2': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED', 'R1-2': 'RESOLVED' }) },
+  ])
+  assert.match(callOf(calls, /F1-1/).prompt, /담당 파일·디렉터리: `src\/core`/)
+  assert.match(callOf(calls, /F1-2/).prompt, /담당 파일·디렉터리: `src\/ui`/)
+  const { result } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto', max_fix: 1 }, [
+    ...autoBuild(review({ findings: [at(finding('major', '경계값'), 'src/core/a.ts#L10')], ac: acMap(AC) })),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.deepEqual(result.trail.find((x) => x.stage === 'auto-assign').assignments, ['F1-1 light: R1-1'])
+})
+
+// ---------------------------------------------------------------- 3차 점검(Fable)·실제 실행에서 찾은 시나리오
+const reviewOnce = (findings, over = {}) => review({ findings, ac: acMap(AC), ...over })
+
+test('auto: 위치가 두 작업에 걸친 지적과 다시 열린 항목은 저장소 전체 범위로, 이전 수정자의 범위 밖 요청과 함께 맡긴다', async () => {
+  const { calls } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto' }, [
+    ...autoBuild(reviewOnce([at(finding('major', '호출부 불일치'), 'src/core/a.ts:10, src/ui/b.ts:3')])),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' }), { scope_requests: ['src/db.ts 스키마도 바꿔야 함'] }) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: /^재확인 2/, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+    { type: 'fixer', label: /F2-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 3/, respond: review() },
+    { type: 'reviewer', label: /^재확인 3/, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.match(callOf(calls, /F1-1/).prompt, /담당 파일·디렉터리: \(지정 없음 — 스펙 전체\)/)
+  const f21 = callOf(calls, /F2-1/)
+  assert.match(f21.prompt, /담당 파일·디렉터리: \(지정 없음 — 스펙 전체\)/)
+  assert.match(f21.prompt, /담당 밖 요청: src\/db\.ts 스키마도 바꿔야 함/)
+})
+
+test('auto: 담당을 정할 수 없는 항목은 작업 중 최고 등급 이상으로, 위치 표기가 달라도 경로를 찾는다', async () => {
+  // tasks 생략 + heavy 단일 작업에서 검증 실패만 → heavy
+  const single = await run({ ...ARGS, tier: 'heavy', fix_policy: 'auto', max_fix: 1 }, [
+    { type: 'developer', respond: devDone() },
+    { type: 'reviewer', label: BLIND, respond: review({ checks: 'FAIL' }) },
+    { type: 'fixer', respond: fix(null) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+  ])
+  assert.match(callOf(single.calls, /F1-1/).opts.label, /\(heavy\)/)
+
+  // 담당 파일이 없는 작업은 다른 작업이 있으면 담당으로 보지 않는다. 위치 앞의 마크다운 기호는 무시한다.
+  const tasks = [
+    { id: 'CORE', title: '핵심', tier: 'heavy', files: ['src/core'], acceptance_criteria: AC },
+    { id: 'DOC', title: '문서', tier: 'light', files: [], depends_on: ['CORE'] },
+  ]
+  const steps = (findings) => [
+    { type: 'developer', label: /CORE/, respond: devDone() },
+    { type: 'developer', label: /DOC/, respond: devDone([]) },
+    { type: 'reviewer', label: BLIND, respond: reviewOnce(findings) },
+    { type: 'fixer', respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ]
+  const outside = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 1 }, steps([at(finding('major', '테스트'), 'test/core.test.ts:1')]))
+  assert.match(callOf(outside.calls, /F1-1/).opts.label, /\(heavy\)/, '담당 불명은 작업 중 최고 등급')
+  const md = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 1 }, steps([at(finding('major', '경계'), '- **src/core/a.ts:10**')]))
+  assert.match(callOf(md.calls, /F1-1/).prompt, /담당 파일·디렉터리: `src\/core`/)
+  const prose = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 1 }, steps([at(finding('major', '전반'), '검증 명령 전체')]))
+  assert.match(callOf(prose.calls, /F1-1/).prompt, /\(지정 없음 — 스펙 전체\)/, '경로가 아닌 위치는 담당 불명')
+})
+
+test('워커가 절대 경로로 보고해도 결과와 PR 요약에는 저장소 기준 상대 경로가 남고, 자동 배정도 그 경로를 쓴다', async () => {
+  const ROOT = '/Users/someone/work/repo'
+  const { result, calls } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto', max_fix: 1 }, [
+    { type: 'developer', label: /CORE/, respond: devDone(['AC-1'], { changed_files: [`${ROOT}/src/core/a.ts`] }) },
+    { type: 'developer', label: /UI/, respond: devDone(['AC-2'], { changed_files: ['src/ui/b.ts'] }) },
+    { type: 'reviewer', label: BLIND, respond: reviewOnce([at(finding('major', '경계'), `${ROOT}/src/ui/b.ts:3`)]) },
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' }), { changed_files: [`${ROOT}/README.md`, `${ROOT}/src/ui/b.ts`] }) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.deepEqual(result.changed_files, ['src/core/a.ts', 'src/ui/b.ts', 'README.md'])
+  assert.doesNotMatch(result.pr_summary, /Users\/someone/)
+  assert.deepEqual(result.reports.find((r) => r.id === 'CORE').changed_files, ['src/core/a.ts'], '워커 보고도 상대 경로')
+  assert.deepEqual(result.reports.find((r) => r.id === 'F1-1').changed_files, ['README.md', 'src/ui/b.ts'])
+  assert.match(callOf(calls, /F1-1/).prompt, /담당 파일·디렉터리: `src\/ui`/, '절대 경로 위치도 담당 작업을 찾는다')
+})
+
+test('수정자가 일부 중단된 뒤 남은 지적을 모두 면제하면, 바뀐 작업 트리를 다시 검수한다', async () => {
+  const prev = await needsFixState([finding('major', '경계값'), finding('major', '문구')])
+  const assignments = [
+    { items: ['R1-1'], tier: 'standard', files: ['src/coupon.ts'] },
+    { items: ['R1-2'], tier: 'light', files: ['src/messages.ts'] },
+  ]
+  const { result: aborted } = await run({ stage: 'fix', state: prev.state, assignments }, [
+    { type: 'fixer', label: /F1-1/, respond: null },
+    { type: 'fixer', label: /F1-2/, respond: fix(resolutions({ 'R1-2': 'FIXED' }), { changed_files: ['src/messages.ts'] }) },
+  ])
+  const waive = [{ id: 'R1-1', reason: '오탐' }, { id: 'R1-2', reason: '오탐' }]
+  const { result, calls } = await run({ stage: 'fix', state: aborted.state, waive }, [{ type: 'reviewer', label: BLIND, respond: review() }])
+  assert.equal(calls.length, 1, '면제만으로 통과시키지 않고 블라인드 검수를 다시 돈다')
+  assert.equal(result.status, 'PASSED')
+  assert.equal(result.round, 2)
+  assert.match(result.pr_summary, /R1-1 경계값 — 사유: 오탐/)
+})
+
+test('다시 열린 항목에는 마지막 배정 등급과 그 조치가 붙고(lead), auto 수정자 중단 결과에는 열린 항목이 실린다', async () => {
+  const prev = await needsFixState([finding('major', '오류 경로')])
+  const { result } = await run({ stage: 'fix', state: prev.state, assignments: [{ items: ['R1-1'], tier: 'light' }] }, [
+    { type: 'fixer', respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+  ])
+  assert.deepEqual(result.open_items[0].prev_attempt, { assignment: 'F1-1', action: 'FIXED', detail: 'R1-1 FIXED 근거' })
+
+  const { result: aborted } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto' }, [
+    ...autoBuild(reviewOnce([at(finding('major', '경계'), 'src/core/a.ts:1')])),
+    { type: 'fixer', label: /F1-1/, respond: null },
+  ])
+  assert.deepEqual(aborted.open_items.map((o) => `${o.id}:${o.title}`), ['R1-1:경계'])
+})
+
+test('auto: 이전 수정 시도는 중단 뒤 이어서 호출해도 다음 수정자에게 전달된다', async () => {
+  const { result: aborted } = await run({ ...ARGS, tasks: AUTO_TASKS, fix_policy: 'auto' }, [
+    ...autoBuild(reviewOnce([at(finding('major', '경계'), 'src/core/a.ts:1')])),
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'DISPUTED' })) },
+    { type: 'reviewer', label: /^검수 2/, respond: new Error('overloaded') },
+  ])
+  assert.equal(aborted.state.kind, 'review')
+  const { calls } = await run({ stage: 'review', state: aborted.state }, [
+    { type: 'reviewer', label: BLIND, respond: review() },
+    { type: 'reviewer', label: VERIFY, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+    { type: 'fixer', label: /F2-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 3/, respond: review() },
+    { type: 'reviewer', label: /^재확인 3/, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.match(callOf(calls, /F2-1/).prompt, /이전 수정 시도 \(F1-1 · DISPUTED\)/)
+  assert.doesNotMatch(callOf(calls, VERIFY).prompt, /DISPUTED 근거/)
+})
+
+test('state가 비었거나, 이어서 호출할 때 fix_policy를 바꾸면 원인을 알려 준다', async () => {
+  const empty = await run({ stage: 'fix', state: {} }, [])
+  assert.match(empty.result.error, /state가 직전 결과와 다릅니다/)
+  const prev = await needsFixState([finding('major', '오류 경로')])
+  const switched = await run({ stage: 'fix', state: prev.state, fix_policy: 'auto' }, [])
+  assert.equal(switched.result.status, 'ERROR')
+  assert.match(switched.result.error, /처음 build에서만/)
+})
+
+test('auto: 같은 AC를 두 작업이 맡으면 담당 불명, heavy는 다시 열려도 heavy, 리드가 배정을 넘기면 그 라운드만 리드 배정', async () => {
+  const tasks = [
+    { id: 'A', title: 'A', tier: 'heavy', files: ['src/a'], acceptance_criteria: ['AC-1', 'AC-2'] },
+    { id: 'B', title: 'B', tier: 'light', files: ['src/b'], acceptance_criteria: ['AC-2'] },
+  ]
+  const build = [
+    { type: 'developer', label: /구현 A/, respond: devDone(AC) },
+    { type: 'developer', label: /구현 B/, respond: devDone(['AC-2']) },
+  ]
+  const shared = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 1 }, [
+    ...build,
+    { type: 'reviewer', label: BLIND, respond: review({ ac: { ...acMap(['AC-1']), 'AC-2': { status: 'NOT_MET', evidence: '없음' } } }) },
+    { type: 'fixer', respond: fix(null) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+  ])
+  assert.match(callOf(shared.calls, /F1-1/).prompt, /\(지정 없음 — 스펙 전체\)/)
+  assert.match(callOf(shared.calls, /F1-1/).opts.label, /\(heavy\)/)
+
+  const steps = [
+    ...build,
+    { type: 'reviewer', label: BLIND, respond: reviewOnce([at(finding('major', '정합성'), 'src/a/x.ts:1')]) },
+  ]
+  const { result: needs, calls } = await run({ ...ARGS, tasks, fix_policy: 'auto', max_fix: 2 }, [
+    ...steps,
+    { type: 'fixer', label: /F1-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 2/, respond: review() },
+    { type: 'reviewer', label: /^재확인 2/, respond: verify({ 'R1-1': 'UNRESOLVED' }) },
+    { type: 'fixer', label: /F2-1/, respond: fix(resolutions({ 'R1-1': 'FIXED' })) },
+    { type: 'reviewer', label: /^검수 3/, respond: review() },
+    { type: 'reviewer', label: /^재확인 3/, respond: verify({ 'R1-1': 'RESOLVED' }) },
+  ])
+  assert.match(callOf(calls, /F1-1/).opts.label, /\(heavy\)/)
+  assert.match(callOf(calls, /F2-1/).opts.label, /\(heavy\)/, 'heavy가 최대')
+  assert.equal(needs.status, 'PASSED')
+
+  // 수정자 중단 뒤 리드가 배정을 직접 넘기면 그 배정을 따르고, 다시 중단되면 같은 배정 재시도를 안내한다.
+  const { result: aborted } = await run({ ...ARGS, tasks, fix_policy: 'auto' }, [...steps, { type: 'fixer', respond: null }])
+  const manual = { stage: 'fix', state: aborted.state, assignments: [{ items: ['R1-1'], tier: 'light', files: ['src/a'] }] }
+  const again = await run(manual, [{ type: 'fixer', label: /\(light\)/, respond: null }])
+  assert.equal(again.result.status, 'ABORTED')
+  assert.match(again.result.next, /같은 배정으로 fix를 다시/)
 })
