@@ -29,6 +29,15 @@
 > [!TIP]
 > 팀 프로젝트마다 **담당자 1명만** 설치해서 PR로 머지하면 됩니다. 나머지 팀원은 `git pull`만 하면 바로 쓸 수 있습니다.
 
+```mermaid
+flowchart LR
+    A["담당자 1명<br/>npx로 설치"] --> B["PROJECT.md 작성<br/>settings.json 조정"]
+    B --> C["원격 CI ·<br/>CODEOWNERS 설정"]
+    C --> D["PR 머지"]
+    D --> E["팀원은<br/>git pull만"]
+    E --> F(["바로 사용"])
+```
+
 **1. 설치하기**: 적용할 프로젝트 루트에서 실행합니다. (Node.js 18+ 필요)
 
 ```bash
@@ -47,6 +56,19 @@ npx github:soosung476/claude-code-harness-template
 ---
 
 ## 어떤 트랙을 쓸까?
+
+평소에는 대화하며 바로 고치고(Track 1), 검증이 중요한 작업만 `dev` 워크플로에 맡깁니다(Track 2). 두 트랙 모두 마지막 관문은 원격 CI입니다.
+
+```mermaid
+flowchart LR
+    U(["요청"]) --> Q{"AC가 정리된<br/>중요 작업이고<br/>dev를 요청했나?"}
+    Q -->|"아니오 (기본)"| T1["Track 1<br/>리드가 직접 수정<br/>+ 테스트·린트"]
+    Q -->|"예 (Opt-in)"| T2[["Track 2 · dev 워크플로<br/>developer → reviewer<br/>⇄ fixer 반복"]]
+    T1 --> PR["커밋 · PR"]
+    T2 -->|"PASSED<br/>+ pr_summary"| PR
+    PR --> CI{"원격 CI<br/>+ CODEOWNERS"}
+    CI -->|"통과"| M(["main에 머지"])
+```
 
 | | **Track 1 · 일상 대화형** (기본) | **Track 2 · `dev` 워크플로** (Opt-in) |
 |---|---|---|
@@ -67,17 +89,49 @@ npx github:soosung476/claude-code-harness-template
 
 ```mermaid
 flowchart LR
-    S["리드<br/>스펙·AC 합의"] --> D["developer<br/>구현 + 테스트·린트"]
+    S["리드<br/>스펙·AC 합의"] --> V{"입력<br/>검증"}
+    V -.->|"AC 누락·중복 ID"| E(["ERROR"])
+    V --> D["developer<br/>구현 + 테스트·린트"]
+    D -.->|"진행 불가"| B(["BLOCKED"])
     D --> R["reviewer<br/>적대적 검수<br/>(편집 도구 없음)"]
     R -->|"통과"| P(["PASSED<br/>+ pr_summary"])
-    R -->|"blocker·major 남음"| F["fixer<br/>지적 해결 + 회귀 테스트"]
+    R -->|"blocker·major 남음"| F["fixer<br/>지적 해결<br/>+ 회귀 테스트"]
     F -->|"재검수"| R
     R -.->|"수정 횟수 소진"| X(["FAILED"])
 ```
 
 - 단계마다 **새 1회용 세션**에서 실행합니다. 실행 중인 파이프라인에는 개입하지 않습니다.
-- 수정은 **기본 최대 2회**까지 하고, 0~3회 사이로 조정할 수 있습니다(`max_fix`).
+- 수정은 **기본 최대 2회**까지 하고, 0~3회 사이로 조정할 수 있습니다(`max_fix`). 검수는 수정 횟수보다 1회 많은 최대 3회입니다.
+- 어느 단계든 에이전트가 오류로 끝나면 `ABORTED`로 중단됩니다.
 - 요청이 크면 독립적으로 검증할 수 있는 작은 스토리로 나눠 차례로 실행하세요.
+
+### 단계 사이에는 JSON만 오갑니다
+
+각 에이전트는 앞 단계의 대화를 볼 수 없습니다. 볼 수 있는 것은 **작업 트리의 코드**와 **오케스트레이터(`dev.js`)가 넘겨주는 구조화 출력(JSON)** 뿐입니다. 그래서 태스크 기록 파일이 Git에 남지 않습니다.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Lead as 리드 (메인 세션)
+    participant O as dev.js (오케스트레이터)
+    participant D as developer
+    participant R as reviewer
+    participant F as fixer
+
+    Lead->>O: args = 스펙 객체 (title, goal, requirements, AC ...)
+    Note over O: 입력 검증 · R-n / AC-n 번호 부여<br/>이번 실행용 출력 스키마 생성
+    O->>+D: 스펙 (새 1회용 세션)
+    D-->>-O: JSON · 변경 파일, AC별 증명, 실행한 검증
+    O->>+R: 스펙 + 개발 보고 (믿지 말고 직접 재검증)
+    R-->>-O: JSON · checks, ac_results, findings
+    Note over O: 판정 계산 → FAIL<br/>지적 ID 부여 (R1-1, R1-2)
+    O->>+F: 스펙 + 차단 지적 R1-1, R1-2 + 미충족 AC
+    F-->>-O: JSON · resolutions (FIXED / DISPUTED)
+    O->>+R: 스펙 + 수정 보고 + 이전 차단 지적
+    R-->>-O: JSON · prior_findings 전부 RESOLVED, 새 차단 지적 0건
+    Note over O: 판정 계산 → PASS
+    O-->>Lead: PASSED · AC 검증표 · 권고사항 · pr_summary
+```
 
 ### 입력 (`args`)
 
@@ -120,17 +174,30 @@ Workflow({ name: "dev", args: {
 
 ### 판정 규칙
 
-검수자는 PASS/FAIL을 직접 선언하지 않습니다. **오케스트레이터 코드가** 아래 조건이 모두 맞을 때만 통과로 판정합니다.
+검수자는 PASS/FAIL을 직접 선언하지 않습니다. **오케스트레이터 코드가** 아래 네 조건이 모두 맞을 때만 통과로 판정합니다.
 
-```text
-통과 = 검증(checks.status)이 PASS, 또는 근거가 적힌 PREEXISTING_ONLY
-     ∧ 모든 AC가 MET
-     ∧ 새 blocker·major 지적이 0건
-     ∧ 이전 라운드의 차단 지적이 모두 RESOLVED
+```mermaid
+flowchart LR
+    C1["검증 명령<br/>checks.status = PASS<br/>또는 근거가 적힌 PREEXISTING_ONLY"] --> AND{{"네 조건을<br/>모두 충족?"}}
+    C2["모든 AC가<br/>MET"] --> AND
+    C3["새 blocker · major<br/>0건"] --> AND
+    C4["이전 차단 지적<br/>전부 RESOLVED"] --> AND
+    AND -->|"예"| P(["PASS"])
+    AND -->|"아니오"| X(["FAIL → 수정 단계로"])
 ```
 
-- **`blocker`·`major`만 통과를 막습니다.** `minor`·`nit`은 참고용 권고사항(`advisories`)으로만 남겨서 사소한 지적 때문에 핑퐁이 길어지지 않게 합니다.
+- **`blocker`·`major`만 통과를 막습니다.** `minor`·`nit`은 참고용 권고사항(`advisories`)으로만 남겨서 사소한 지적 때문에 핑퐁이 길어지지 않게 합니다. 반대로 위 네 조건 중 하나로 기록되지 않은 막연한 우려로는 통과를 막을 수 없습니다.
 - 지적 ID(`R<라운드>-<번호>`)는 오케스트레이터가 붙입니다. 이미 해결된 차단 지적도 라운드마다 다시 판정해서 회귀를 잡아냅니다.
+
+지적이 라운드를 거치며 추적되는 예시입니다.
+
+| 지적 | 검수 1 | 수정 1 | 검수 2 | 수정 2 | 검수 3 |
+|---|---|---|---|---|---|
+| `R1-1` blocker | 발견 | FIXED | RESOLVED | — | RESOLVED (회귀 감시) |
+| `R1-2` major | 발견 | DISPUTED | UNRESOLVED (반박 기각) | FIXED | RESOLVED |
+| `R1-3` minor | 발견 → 권고 | 비용이 작으면 선택 반영 | — | — | — |
+| `R2-1` major | | | 새로 발견 | FIXED | RESOLVED |
+| **판정** | FAIL | | FAIL | | **PASS → `PASSED`** |
 
 <details>
 <summary><b>자세히: 실행마다 만드는 스키마</b></summary>
@@ -142,6 +209,15 @@ Workflow({ name: "dev", args: {
 - 검수자의 `ac_results`는 스펙의 AC ID(`AC-1`, `AC-2`…)를, `prior_findings`는 이전 라운드 차단 지적 ID를 **필수 키**로 가지며, 그 밖의 키는 허용하지 않습니다.
 - 수정자의 `resolutions`도 아직 열린 차단 지적 ID를 필수 키로 가집니다.
 - 그래서 판정 누락, 중복, 엉뚱한 ID는 런타임의 스키마 검증 단계에서 걸러집니다. 오케스트레이터가 나중에 따로 검사하거나 재검수하지 않습니다.
+
+```text
+스펙의 AC: AC-1, AC-2, AC-3
+  → reviewer 스키마  ac_results     = { AC-1, AC-2, AC-3 }   세 키 모두 필수 · 다른 키 금지
+
+이전 라운드 차단 지적: R1-1, R1-2
+  → reviewer 스키마  prior_findings = { R1-1, R1-2 }         모두 필수 · 다른 키 금지
+  → fixer 스키마     resolutions    = { R1-1, R1-2 }         열린 차단 지적마다 FIXED / DISPUTED
+```
 
 </details>
 
@@ -250,7 +326,18 @@ npx github:soosung476/claude-code-harness-template --update
 
 ## 안전장치의 범위와 한계
 
-이 하네스는 도입 부담을 줄이려고 `PreToolUse` 훅 가드를 뺀 **경량 구성**입니다. 아래 규칙은 실수를 막기 위한 패턴일 뿐, 완전한 보안 샌드박스가 아닙니다.
+이 하네스는 도입 부담을 줄이려고 `PreToolUse` 훅 가드를 뺀 **경량 구성**입니다. 대신 네 겹의 방어선을 둡니다. **①~③은 실수를 막기 위한 장치일 뿐 완전한 보안 샌드박스가 아니며, 실제로 강제하는 최종 게이트는 ④ 원격 CI입니다.**
+
+```mermaid
+flowchart LR
+    S1["<b>① settings.json</b><br/>세션 전체 · Track 1·2<br/><br/>allow: 읽기 git,<br/>검증 명령<br/>ask: git stash,<br/>git restore<br/>deny: 엔진 파일 편집,<br/>파괴적 git, 배포"]
+    S2["<b>② 에이전트 정의</b><br/>Track 2<br/><br/>reviewer:<br/>Write · Edit ·<br/>NotebookEdit 제거<br/>공통: Agent · Workflow<br/>등 위임 도구 제거"]
+    S3["<b>③ 프롬프트 규약<br/>+ diff 검수</b><br/>Track 2<br/><br/>git 쓰기 · 검증 꼼수 금지<br/>reviewer가 diff에서<br/>스냅샷 · 억제 주석 ·<br/>테스트 삭제 적발"]
+    S4["<b>④ 원격 게이트</b><br/>필수 · 최종 강제<br/><br/>CI: 테스트 · 린트 ·<br/>타입 · 빌드<br/>+ 위생 검사<br/>CODEOWNERS:<br/>하네스 변경 승인"]
+    S1 --> S2 --> S3 --> S4
+    classDef gate stroke-width:3px
+    class S4 gate
+```
 
 ### 무엇이 막히나
 
@@ -265,9 +352,15 @@ npx github:soosung476/claude-code-harness-template --update
 
 > [!WARNING]
 > **에이전트 정의의 `permissionMode`는 메인 세션이 `default`·`dontAsk`일 때만 적용됩니다.**
-> 메인 세션이 `acceptEdits`·`auto`·`bypassPermissions`이면 모든 하위 에이전트가 같은 모드로 실행되고, `reviewer: default`, `developer`·`fixer: acceptEdits` 설정은 무시됩니다. 메인 세션이 `plan`이면 하위 에이전트도 `plan`으로 실행됩니다. ([공식 문서](https://code.claude.com/docs/en/sub-agents))
->
-> → Track 2는 메인 세션을 **`default` 모드**로 두고 실행하세요. **`bypassPermissions` 모드에서는 실행하지 마세요.**
+> Track 2는 메인 세션을 **`default` 모드**로 두고 실행하세요. **`bypassPermissions` 모드에서는 실행하지 마세요.**
+
+| 메인 세션 모드 | 하위 에이전트가 실행되는 모드 |
+|---|---|
+| `default` · `dontAsk` | 에이전트 정의를 따름 (`reviewer`: `default`, `developer`·`fixer`: `acceptEdits`) |
+| `acceptEdits` · `auto` · `bypassPermissions` | 메인 세션과 같은 모드 (`permissionMode` 설정 무시) |
+| `plan` | `plan` |
+
+`reviewer`의 편집 도구는 `disallowedTools`로 빠져 있으므로 모드와 관계없이 쓸 수 없습니다. ([공식 문서](https://code.claude.com/docs/en/sub-agents))
 
 <details>
 <summary><b>자세히: Bash 경로, 스냅샷, 자동 수정 점검</b></summary>
@@ -293,6 +386,22 @@ npx github:soosung476/claude-code-harness-template --update
 | **`PROJECT.md`를 자동으로 고치지 않음.** 하위 에이전트는 변경 권장만 보고하고, 실제 수정은 팀이 PR로 합니다. | 동시에 올라온 PR끼리 머지 충돌이 나지 않습니다. |
 | **OS와 플랜에 중립.** Python/Bash 전용 가드 스크립트가 없고 모델도 하드코딩하지 않습니다. | macOS·Linux·Windows에서 똑같이 동작하고, 팀원별 플랜·엔터프라이즈(Bedrock·Vertex·API) 환경을 그대로 이어받습니다. |
 | **애자일 판정.** `blocker`·`major`만 차단합니다. | 사소한 지적 때문에 생기는 핑퐁이 줄어듭니다. |
+
+**`base_ref`를 지정했을 때의 비교 기준**
+
+```mermaid
+gitGraph
+    commit id: "A"
+    commit id: "B (merge-base)"
+    branch feature
+    checkout feature
+    commit id: "내 작업"
+    checkout main
+    commit id: "C (팀원 머지)"
+    commit id: "D (팀원 머지)"
+```
+
+작업 중에 `main`이 C, D로 앞서 나가도 `git diff main`으로 비교하지 않습니다. `git merge-base main HEAD`로 분기점 **B**를 구한 뒤 `git diff B`로 비교하므로, 검수 대상에는 **내 작업만** 들어갑니다.
 
 ---
 
