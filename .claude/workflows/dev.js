@@ -1,10 +1,10 @@
 export const meta = {
   name: 'dev',
-  description: '리드 주도 개발 파이프라인. build: 리드가 나눈 작업을 developer 워커가 병렬 구현 → 블라인드 reviewer 검수. fix: 리드가 열린 지적을 fixer에게 배정 → 재검수. 워커·수정자 모델 등급은 리드가 고르고, 검수자는 작성자 보고 없이 스펙과 코드만 본다. 결과에 state가 있으면 next 안내대로 이어서 호출한다.',
-  whenToUse: '검증 가능한 수락 기준(AC)이 정리된 기능 구현·핵심 로직 변경·복잡한 버그 수정 시 리드가 호출한다. 처음: { title, goal, requirements, acceptance_criteria, out_of_scope, tasks: [{ id, title, instructions, files, tier, depends_on, acceptance_criteria, context }], base_ref?, verify_commands?, max_fix?, notes? }. 이어서: 결과의 next 안내대로 { stage: "build" | "review" | "fix", state(그대로), tasks? | assignments? | waive? }. 탐색·간단 수정(Track 1)에는 호출하지 않는다.',
+  description: '리드 주도 개발 파이프라인. build: 리드가 나눈 작업을 developer 워커가 병렬 구현 → 블라인드 reviewer 검수. fix: 열린 지적을 fixer에게 배정(리드가 직접 · 또는 fix_policy "auto"면 워크플로가 규칙대로) → 재검수. 워커·수정자 모델 등급은 리드의 판단을 따르고, 검수자는 작성자 보고 없이 스펙과 코드만 본다. 결과에 state가 있으면 next 안내대로 이어서 호출한다.',
+  whenToUse: '검증 가능한 수락 기준(AC)이 정리된 기능 구현·핵심 로직 변경·복잡한 버그 수정 시 리드가 호출한다. 처음: { title, goal, requirements, acceptance_criteria, out_of_scope, tasks: [{ id, title, instructions, files, tier, depends_on, acceptance_criteria, context }], fix_policy?: "lead" | "auto", base_ref?, verify_commands?, max_fix?, notes? }. 이어서: 결과의 next 안내대로 { stage: "build" | "review" | "fix", state(그대로), tasks? | assignments? | waive? }. 탐색·간단 수정(Track 1)에는 호출하지 않는다.',
   phases: [
     { title: '구현', detail: 'developer 워커 · 리드가 나눈 작업을 병렬 실행 · 작업별 모델 등급' },
-    { title: '수정', detail: 'fixer · 리드가 배정한 지적 해결 · 배정별 모델 등급' },
+    { title: '수정', detail: 'fixer · 리드 또는 자동 배정한 지적 해결 · 배정별 모델 등급' },
     { title: '검수', detail: 'reviewer · 블라인드 검수 → 이전 차단 지적 재확인' },
   ],
 }
@@ -15,6 +15,7 @@ const CONFIG = {
   maxFix: 2, // 수정 라운드 최대 횟수 (0~3, args.max_fix로 작업별 조정 가능)
   // 워커(developer)·수정자(fixer) 모델 등급. 리드가 작업·배정마다 tier 이름으로 고른다.
   // 모델은 별칭(sonnet·opus)으로 적어 제공자(Anthropic API·Bedrock·Vertex 등) 설정을 그대로 따른다.
+  // 낮은 등급부터 순서대로 적는다(자동 배정의 "한 단계 올림"이 이 순서를 쓴다).
   tiers: {
     light: { model: 'sonnet', effort: 'high' }, // 단순 리팩터·기계적 변경·패턴이 정해진 구현
     standard: { model: 'opus', effort: 'medium' }, // 일반 기능·여러 모듈에 걸친 로직
@@ -23,12 +24,20 @@ const CONFIG = {
   defaultTier: 'standard', // tasks를 생략한 단일 워커의 등급 (args.tier로 바꿀 수 있음)
   review: { model: 'opus', effort: 'xhigh' }, // 블라인드 검수자
   verify: { model: 'opus', effort: 'xhigh' }, // 이전 차단 지적 재확인 (비용을 줄이려면 'high')
+  // 수정 배정 방식 (args.fix_policy로 실행마다 선택)
+  // - 'lead': 검수에서 차단 항목이 나오면 NEEDS_FIX로 리드에게 돌아가고, 리드가 배정한다.
+  // - 'auto': 워크플로가 아래 규칙으로 배정해 PASSED·FAILED까지 이어 간다. 리드 컨텍스트에는 최종 결과만 쌓인다.
+  //   등급 = 지적 위치·AC를 담당한 작업의 등급(정할 수 없으면 defaultTier), blocker는 blockerFloor 이상,
+  //   직전 수정 뒤에도 열려 있는 항목은 한 단계 올림. 담당 작업이 하나로 정해지지 않으면 수정자 하나에 모두 맡긴다.
+  fixPolicy: 'lead',
+  autoFix: { blockerFloor: 'standard' },
 }
 
 // 설계 원칙
 // - 리드가 판단하는 지점(작업 분할·등급 선택, 지적 배정·면제)과 중단 지점에서 워크플로가 끝나고 리드에게 돌아간다.
 //   이어서 할 일이 있으면 결과에 state와 next 안내를 담는다. 리드는 state를 그대로 되돌려 주며(체크섬으로
 //   변조·누락을 막는다), 저장소에는 기록 파일을 남기지 않는다.
+// - 리드 컨텍스트를 아낀다: 결과에는 이번 호출의 판단 재료만 담고, 누적 기록은 state와 최종 pr_summary에만 둔다.
 // - 검수 쪽에는 작성자의 말이 들어가지 않는다. 블라인드 검수자는 스펙과 작업 트리만, 재확인 검수자는 여기에
 //   이전 차단 지적만 더 받는다. 수정자의 반박은 리드가 읽고 판단한다.
 // - 단계 간 데이터는 실행마다 만드는 스키마로 강제한다(AC ID·지적 ID를 필수 키로).
@@ -36,7 +45,8 @@ const CONFIG = {
 // - 지적 ID는 오케스트레이터가 붙인다(R<라운드>-<번호>).
 
 // ---------------------------------------------------------------- 입력 공통
-const STATE_VERSION = 1
+const STATE_VERSION = 2
+const TIER_ORDER = Object.keys(CONFIG.tiers)
 const TIER_NAMES = Object.keys(CONFIG.tiers).join(' | ')
 const USAGE_BUILD =
   'Workflow({name: "dev", args: { title, goal, requirements: ["..."], acceptance_criteria: ["AC-1: ..."], out_of_scope: ["..."], tasks: [{ id: "T-1", title, instructions, files: ["src/a.ts"], tier: "light|standard|heavy", depends_on: [], acceptance_criteria: ["AC-1"] }] }})'
@@ -51,6 +61,8 @@ const NEXT = {
     '수정 횟수를 모두 썼습니다. 남은 차단 지적이 오탐이라고 직접 확인했다면 Workflow({name: "dev", args: { stage: "fix", state: <그대로>, waive: [{ id, reason }] }})로 면제만 할 수 있습니다(배정 불가).',
   retryFix:
     '이 결과의 state와 같은 배정으로 fix를 다시 호출하세요(이번 호출의 면제는 state에 이미 반영되어 다시 넘기지 않습니다). 성공한 배정의 변경은 작업 트리에 남아 있으며, 다시 실행되면 이미 고친 코드를 확인합니다.',
+  retryAuto:
+    'Workflow({name: "dev", args: { stage: "fix", state: <이 결과의 state 그대로> }})로 다시 호출하세요. 열린 항목은 다시 자동 배정됩니다(이번 호출의 면제는 state에 이미 반영됨). 성공한 배정의 변경은 작업 트리에 남아 있습니다.',
 }
 const STAGE_OF_KIND = { tasks: 'build', review: 'review', fix: 'fix', final: 'fix' }
 
@@ -70,6 +82,15 @@ const tierLabel = (tier) => {
   const t = CONFIG.tiers[tier]
   return t ? `${tier} (${t.model} · ${t.effort})` : tier
 }
+const tierRank = (tier) => TIER_ORDER.indexOf(tier)
+const maxTier = (...tiers) => tiers.filter((t) => tierRank(t) >= 0).reduce((a, b) => (tierRank(b) > tierRank(a) ? b : a), TIER_ORDER[0])
+const bumpTier = (tier) => TIER_ORDER[Math.min(TIER_ORDER.length - 1, tierRank(tier) + 1)]
+
+// 빈 값(빈 문자열·빈 배열·빈 객체·null)을 뺀다. 리드에게 가는 결과를 짧게 유지한다.
+const compact = (o) =>
+  Object.fromEntries(
+    Object.entries(o).filter(([, v]) => !(v == null || v === '' || (Array.isArray(v) && !v.length) || (isObj(v) && !Object.keys(v).length)))
+  )
 
 // "AC-3: 내용"처럼 ID가 적힌 항목은 그 ID를 쓰고, ID가 없는 항목에는 비어 있는 다음 번호를 붙인다.
 // "AC-3 내용"처럼 ID로 시작하는데 형식이 어긋난 항목은 조용히 번호를 바꾸지 않고 오류로 돌려준다.
@@ -174,7 +195,11 @@ const unseal = (state) => {
   const broken = { error: 'state가 직전 결과와 다릅니다. 가장 최근 dev 결과의 state 객체를 한 글자도 바꾸지 말고 그대로 넘기세요.' }
   if (!isObj(state)) return broken
   const { checksum, ...body } = state
-  if (body.v !== STATE_VERSION || checksum !== fnv1a(canon(body))) return broken
+  if (body.v !== STATE_VERSION) {
+    if (body.v === undefined) return broken
+    return { error: '다른 버전의 dev 워크플로가 만든 state입니다. 작업 트리의 변경은 그대로 두고, 같은 스펙으로 새로 build하세요.' }
+  }
+  if (checksum !== fnv1a(canon(body))) return broken
   return { body }
 }
 
@@ -193,6 +218,10 @@ const parseSpec = (input) => {
   if (!acs.items.length) {
     return { error: `acceptance_criteria에 검증 가능한 수락 기준(AC)이 1개 이상 필요합니다. 예: ${USAGE_BUILD}` }
   }
+  const fixPolicy = text(input.fix_policy) || CONFIG.fixPolicy
+  if (!['lead', 'auto'].includes(fixPolicy)) {
+    return { error: `fix_policy는 "lead"(리드가 배정) 또는 "auto"(워크플로가 규칙대로 배정) 중 하나여야 합니다 (받은 값: "${fixPolicy}").` }
+  }
   return {
     title: text(input.title) || '개발 작업',
     goal: text(input.goal),
@@ -203,6 +232,7 @@ const parseSpec = (input) => {
     verifyCommands: toList(input.verify_commands),
     notes: text(input.notes),
     maxFix: clampMaxFix(input.max_fix ?? CONFIG.maxFix, clampMaxFix(CONFIG.maxFix, 2)),
+    fixPolicy,
   }
 }
 
@@ -305,6 +335,8 @@ const parseFix = (input, st) => {
   if (st.kind === 'final' && (input.assignments || []).length) {
     return { error: '수정 횟수를 모두 쓴 state입니다. 배정은 할 수 없고, 오탐으로 확인한 차단 지적의 면제(waive)만 할 수 있습니다.' }
   }
+  // auto: 리드가 배정을 넘기지 않으면 면제되지 않은 열린 항목을 워크플로가 배정한다. 배정을 넘기면 리드 배정을 따른다.
+  const auto = st.spec.fixPolicy === 'auto' && st.kind !== 'final' && !(input.assignments || []).length
 
   const assigned = new Map()
   const assignments = []
@@ -341,6 +373,7 @@ const parseFix = (input, st) => {
   }
 
   const missing = open.filter((id) => !assigned.has(id) && !waived.some((w) => w.id === id))
+  if (auto) return { assignments: [], waived, autoItems: missing }
   if (missing.length) {
     return {
       error:
@@ -352,13 +385,22 @@ const parseFix = (input, st) => {
 
   const conflict = concurrencyError(assignments, () => false)
   if (conflict) return { error: conflict }
-  return { assignments, waived }
+  return { assignments, waived, autoItems: null }
 }
 
 // ---------------------------------------------------------------- 입력 해석
-if (!isObj(args)) return { status: 'ERROR', error: `args는 객체로 넘겨야 합니다. 예: ${USAGE_BUILD}` }
-const stageArg = text(args.stage)
-if (!stageArg && args.state != null) {
+// 저장된 워크플로를 스킬로 부르면 args가 JSON 문자열로 넘어올 수 있다. 객체로 풀리면 그대로 쓴다.
+const ARGS = (() => {
+  if (typeof args !== 'string') return args
+  try {
+    return JSON.parse(args)
+  } catch {
+    return args
+  }
+})()
+if (!isObj(ARGS)) return { status: 'ERROR', error: `args는 객체로 넘겨야 합니다. 예: ${USAGE_BUILD}` }
+const stageArg = text(ARGS.stage)
+if (!stageArg && ARGS.state != null) {
   return { status: 'ERROR', error: 'state를 넘길 때는 stage("build"·"review"·"fix")를 함께 지정하세요. 직전 결과의 next 안내를 따르세요.' }
 }
 const STAGE = stageArg || 'build'
@@ -374,24 +416,27 @@ let ANCESTORS = new Map()
 let DONE = {} // 끝난 작업 ID → { summary, changed_files, handoff_notes }
 let FIX = null
 
-if (args.state != null || STAGE !== 'build') {
-  const st = unseal(args.state)
+if (ARGS.state != null || STAGE !== 'build') {
+  const st = unseal(ARGS.state)
   if (st.error) return inputError(st.error)
   if (STAGE_OF_KIND[st.body.kind] !== STAGE) {
     return inputError(`이 state는 stage "${STAGE_OF_KIND[st.body.kind]}"로 이어서 호출해야 합니다. 직전 결과의 next 안내를 따르세요.`)
   }
   PREV = st.body
   SPEC = PREV.spec
+  if (ARGS.fix_policy != null && text(ARGS.fix_policy) !== SPEC.fixPolicy) {
+    return inputError(`fix_policy는 처음 build에서만 정할 수 있습니다(이 실행은 "${SPEC.fixPolicy}"). 바꾸려면 새로 build하세요.`)
+  }
 }
 
 if (STAGE === 'build') {
-  if (args.tasks != null && !Array.isArray(args.tasks)) return inputError(`tasks는 배열로 넘겨야 합니다. 예: ${USAGE_BUILD}`)
+  if (ARGS.tasks != null && !Array.isArray(ARGS.tasks)) return inputError(`tasks는 배열로 넘겨야 합니다. 예: ${USAGE_BUILD}`)
   let plan
   if (PREV) {
     // 이어서 실행: 이전 계획에 리드가 넘긴 작업 정의(고친 작업·새 작업)를 덮어쓴다.
     DONE = PREV.done
     const merged = PREV.tasks.map(toRawTask)
-    for (const [i, t] of (args.tasks || []).entries()) {
+    for (const [i, t] of (ARGS.tasks || []).entries()) {
       const id = isObj(t) ? text(t.id) : ''
       if (!id) return inputError(`tasks[${i}]: 이어서 호출할 때는 작업마다 id가 필요합니다.`)
       if (DONE[id]) return inputError(`${id}는 이미 완료된 작업이라 다시 정의할 수 없습니다.`)
@@ -401,16 +446,16 @@ if (STAGE === 'build') {
     }
     plan = parseTasks(merged, SPEC, CONFIG.defaultTier, DONE)
   } else {
-    const spec = parseSpec(args)
+    const spec = parseSpec(ARGS)
     if (spec.error) return inputError(spec.error)
     SPEC = spec
-    plan = parseTasks(args.tasks || [], SPEC, text(args.tier) || CONFIG.defaultTier)
+    plan = parseTasks(ARGS.tasks || [], SPEC, text(ARGS.tier) || CONFIG.defaultTier)
   }
   if (plan.error) return inputError(plan.error)
   TASKS = plan.tasks
   ANCESTORS = plan.ancestors
 } else if (STAGE === 'fix') {
-  const fx = parseFix(args, PREV)
+  const fx = parseFix(ARGS, PREV)
   if (fx.error) return inputError(fx.error)
   FIX = fx
 }
@@ -465,7 +510,7 @@ const buildDevSchema = (acIds) =>
   obj({
     status: oneOf(['DONE', 'BLOCKED']),
     summary: str('무엇을 어떻게 구현했는지 3줄 이내'),
-    changed_files: strList('추가·수정·삭제한 파일 경로'),
+    changed_files: strList('추가·수정·삭제한 파일의 저장소 루트 기준 상대 경로 (예: src/a.ts)'),
     ...(acIds.length
       ? {
           ac_proofs: keyedBy(
@@ -486,7 +531,7 @@ const buildDevSchema = (acIds) =>
 const FINDING = obj({
   severity: oneOf(['blocker', 'major', 'minor', 'nit']),
   title: str(),
-  location: str('path:line'),
+  location: str('저장소 루트 기준 상대 경로:줄 (예: src/a.ts:12). 여러 곳이면 쉼표로 구분'),
   problem: str(),
   evidence: str('직접 실행·열람한 근거'),
   expected: str('기대 동작 또는 수정 방향'),
@@ -523,7 +568,7 @@ const buildVerifySchema = (priorIds) =>
 const buildFixSchema = (findingIds) =>
   obj({
     summary: str('무엇을 어떻게 고쳤는지 3줄 이내'),
-    changed_files: strList('추가·수정·삭제한 파일 경로'),
+    changed_files: strList('추가·수정·삭제한 파일의 저장소 루트 기준 상대 경로 (예: src/a.ts)'),
     ...(findingIds.length
       ? {
           resolutions: keyedBy(
@@ -564,8 +609,6 @@ const evaluateReview = (review, verify, round, priorIds) => {
 }
 
 // ---------------------------------------------------------------- 프롬프트
-const hasFailedCheck = (checks) => (checks || []).some((c) => c.result !== 'PASS')
-
 const findingLine = (f) =>
   `${f.id} [${f.severity}] ${f.title} (${f.location}) — ${f.problem}` +
   (f.last && f.last.status !== 'RESOLVED' ? ` [라운드 ${f.last.round} ${f.last.status}: ${f.last.evidence}]` : '')
@@ -575,8 +618,8 @@ const findingBlock = (f, extra = []) =>
     `### ${f.id} [${f.severity}] ${f.title}`,
     `- 위치: ${f.location}`,
     `- 문제: ${f.problem}`,
-    `- 근거: ${f.evidence}`,
-    `- 기대: ${f.expected}`,
+    ...(f.evidence ? [`- 근거: ${f.evidence}`] : []),
+    ...(f.expected ? [`- 기대: ${f.expected}`] : []),
     ...(f.last ? [`- 라운드 ${f.last.round} 재확인 [${f.last.status}]: ${f.last.evidence}`] : []),
     ...extra,
   ].join('\n')
@@ -664,12 +707,20 @@ const verifyPrompt = (prior) =>
     '에이전트 정의(.claude/agents/reviewer.md)의 [지적 재확인] 절차대로 판정하고 구조화 출력으로 반환하라. 파일은 수정하지 않는다.',
   ].join('\n')
 
-const fixPrompt = (a, k) => {
-  const last = PREV.last
-  const findings = PREV.tracked.filter((f) => a.items.includes(f.id))
-  const advisories = PREV.advisories.filter((f) => a.items.includes(f.id))
+// ctx: 직전 검수에서 열린 항목 { open, advisories, last } · all: 이번 라운드의 모든 배정
+const fixPrompt = (a, k, ctx, all) => {
+  const last = ctx.last
+  const findings = run.tracked.filter((f) => a.items.includes(f.id))
+  const advisories = ctx.advisories.filter((f) => a.items.includes(f.id))
   const notMet = a.items.filter((id) => AC_IDS.includes(id))
-  const others = FIX.assignments.filter((o) => o.id !== a.id)
+  const others = all.filter((o) => o.id !== a.id)
+  // 같은 호출 안의 이전 수정 시도(자동 배정 루프)가 있으면 그 조치를 다음 수정자에게 알려 준다.
+  const attempt = (id) => {
+    const x = run.attempts[id]
+    if (!x) return []
+    const scope = x.scope_requests && x.scope_requests.length ? ` · 그 수정자의 담당 밖 요청: ${x.scope_requests.join(' / ')}` : ''
+    return [`- 이전 수정 시도 (${x.assignment} · ${x.action}): ${x.detail}${scope} — 이 항목이 다시 열려 있다. 같은 접근을 반복하지 말고 원인을 다시 분석하라.`]
+  }
   return [
     `수정 ${k}/${MAX_FIX}회차 · 배정 ${a.id}. 배정된 차단 원인을 근본적으로 해결하라.` +
       (k === MAX_FIX ? ' 마지막 수정 기회다 — 다음 검수를 통과하지 못하면 워크플로는 FAILED로 끝난다.' : ''),
@@ -682,13 +733,13 @@ const fixPrompt = (a, k) => {
     ...(a.instructions ? [`- 리드 지시: ${a.instructions}`] : []),
     `- 직전 검수 총평: ${last.summary}`,
     ...(findings.length
-      ? ['', '## 반드시 해결할 차단 지적 — 모두 resolutions에 FIXED 또는 DISPUTED로 보고할 것', ...findings.map((f) => findingBlock(f))]
+      ? ['', '## 반드시 해결할 차단 지적 — 모두 resolutions에 FIXED 또는 DISPUTED로 보고할 것', ...findings.map((f) => findingBlock(f, attempt(f.id)))]
       : []),
     ...(notMet.length
       ? [
           '',
           '## 미충족 수락 기준 (NOT_MET)',
-          ...notMet.map((id) => `- ${id}: ${AC_BODY[id]} — 검수 근거: ${last.ac_results[id]?.evidence || '판정 없음'}`),
+          ...notMet.map((id) => [`- ${id}: ${AC_BODY[id]} — 검수 근거: ${last.ac_results[id]?.evidence || '판정 없음'}`, ...attempt(id)].join('\n')),
         ]
       : []),
     ...(a.items.includes('CHECKS')
@@ -760,6 +811,8 @@ const prSummary = (r, checksSummary) => {
 
 // ---------------------------------------------------------------- 실행 상태
 // 누적 상태(라운드·추적 지적·면제·작업 경과)는 이어서 호출할 때 state에서 이어받는다.
+const AUTO = SPEC.fixPolicy === 'auto'
+const ownersOf = (tasks) => tasks.map((t) => ({ id: t.id, files: t.files, tier: t.tier, acs: t.acs }))
 const run = {
   round: PREV ? PREV.round : 0,
   fixes: PREV ? PREV.fixes_used : 0,
@@ -769,8 +822,14 @@ const run = {
   changed: PREV ? [...PREV.history.changed_files] : [],
   mdUpdates: PREV ? [...PREV.history.project_md_updates] : [],
   plan: PREV ? [...PREV.history.plan] : [],
+  itemTiers: PREV ? { ...PREV.item_tiers } : {}, // 항목 ID → 마지막으로 끝난 수정 배정의 등급
+  // 항목 ID → 마지막 수정 조치 (리드의 open_items와 다음 수정자에게 전달, 검수자에게는 가지 않음).
+  // auto에서만 state에 이어 둔다(lead에서는 리드가 결과로 받아 지시로 넘기므로 state를 키우지 않는다).
+  attempts: PREV && PREV.attempts ? { ...PREV.attempts } : {},
+  owners: STAGE === 'build' ? ownersOf(TASKS) : PREV.owners, // 작업별 담당 범위 (자동 배정·경로 정리에 씀)
+  root: PREV ? PREV.root || '' : '', // 에이전트가 절대 경로로 보고할 때 추정한 저장소 루트
 }
-const trail = [] // 이번 호출의 단계 기록
+const trail = [] // 이번 호출의 검수·면제·자동 배정 기록
 const reports = [] // 이번 호출의 워커·수정자 보고 (리드만 본다)
 
 const makeState = (kind, extra = {}) =>
@@ -782,14 +841,37 @@ const makeState = (kind, extra = {}) =>
     fixes_used: run.fixes,
     tracked: run.tracked,
     waived: run.waived,
+    item_tiers: run.itemTiers,
+    ...(AUTO ? { attempts: run.attempts } : {}),
+    owners: run.owners,
+    ...(run.root ? { root: run.root } : {}),
     history: { work: run.work, changed_files: run.changed, project_md_updates: run.mdUpdates, plan: run.plan },
     ...extra,
   })
 
+// 에이전트가 절대 경로로 보고하면 저장소 루트를 추정해 상대 경로로 바꾼다(PR 요약에 로컬 경로가 새지 않게).
+// 루트는 작업 files(상대 경로)가 절대 경로의 뒷부분과 맞는 위치로 추정하고, 찾으면 state에 이어 둔다.
+const ABS_PATH = /^\/|^[A-Za-z]:\//
+const relPath = (p) => {
+  const s = String(p).trim().replace(/\\/g, '/')
+  if (!ABS_PATH.test(s)) return normPath(s)
+  if (!run.root) {
+    const anchors = [...new Set(run.owners.flatMap((o) => o.files.map(globBase)))].filter(Boolean).sort((a, b) => b.length - a.length)
+    for (const a of anchors) {
+      const k = s.endsWith(`/${a}`) ? s.length - a.length - 1 : s.lastIndexOf(`/${a}/`)
+      if (k > 0) {
+        run.root = s.slice(0, k)
+        break
+      }
+    }
+  }
+  return run.root && s.startsWith(`${run.root}/`) ? normPath(s.slice(run.root.length + 1)) : s
+}
+const relFiles = (files) => [...new Set((files || []).map((f) => (typeof f === 'string' ? relPath(f) : '')).filter(Boolean))]
+
 const record = (report) => {
-  for (const f of report.changed_files || []) {
-    const path = typeof f === 'string' ? f.trim() : ''
-    if (path && !run.changed.includes(path)) run.changed.push(path)
+  for (const path of relFiles(report.changed_files)) {
+    if (!run.changed.includes(path)) run.changed.push(path)
   }
   const update = text(report.project_md_update_needed)
   if (update && update !== '없음' && !run.mdUpdates.includes(update)) run.mdUpdates.push(update)
@@ -815,38 +897,192 @@ const acResultsOf = (review) =>
     evidence: review.ac_results?.[id]?.evidence || '판정 없음',
   }))
 
+// 리드에게 가는 보고: 판단에 쓰는 필드만 담는다. AC 증명·검증 로그 원문은 검수자가 직접 다시 확인하므로 싣지 않는다.
+const failedChecks = (checks) => (checks || []).filter((c) => c.result !== 'PASS').map((c) => `${c.command}: ${c.summary}`)
+const workerReport = (t, o) =>
+  compact({
+    id: t.id,
+    title: t.title,
+    tier: tierLabel(t.tier),
+    status: o.status,
+    summary: o.summary,
+    reason: o.reason,
+    blocked_reason: o.status === 'BLOCKED' ? o.blocked_reason : '',
+    changed_files: o.changed_files,
+    ac_not_met: Object.entries(o.ac_proofs || {}).filter(([, p]) => p.status !== 'MET').map(([id, p]) => `${id}: ${p.proof}`),
+    failed_checks: failedChecks(o.checks_run),
+    assumptions: o.assumptions,
+    scope_requests: o.scope_requests,
+  })
+const fixerReport = (a, c) =>
+  compact({
+    id: a.id,
+    tier: tierLabel(a.tier),
+    items: a.items,
+    auto: !!a.auto || null,
+    status: c.error ? 'ABORTED' : 'DONE',
+    reason: c.error,
+    summary: c.data?.summary,
+    changed_files: c.data?.changed_files,
+    // 반박(DISPUTED)은 리드만 읽는다. FIXED 설명은 재확인 검수자가 코드로 판정하므로 싣지 않는다.
+    disputed: Object.fromEntries(
+      Object.entries(c.data?.resolutions || {}).filter(([, r]) => r.action === 'DISPUTED').map(([id, r]) => [id, r.detail])
+    ),
+    failed_checks: failedChecks(c.data?.checks_run),
+    scope_requests: c.data?.scope_requests,
+  })
+
 // review는 현재 작업 트리를 검수한 결과일 때만 넘긴다(중단되면 직전 검수는 이미 낡았다).
-// 이어서 할 일이 있으면 state와 next 안내를 함께 넘긴다.
+// 중간 결과(NEEDS_FIX·BLOCKED·ABORTED)에는 이번 호출의 판단 재료만 담고, 누적 기록은 state에만 둔다.
+// 최종 결과(PASSED·FAILED)는 작업 분담·경과·AC 검증·권고를 pr_summary 한곳에 모은다.
 const finish = (status, { review = null, ev = null, summary = '', reason = '', remaining = [], state = null, next = '', extra = {} } = {}) => {
+  const final = status === 'PASSED' || status === 'FAILED'
   const result = {
     title: SPEC.title,
     stage: STAGE,
     status,
+    ...(AUTO ? { fix_policy: 'auto' } : {}),
     round: run.round,
     max_review: MAX_REVIEW,
     fixes_used: run.fixes,
     max_fix: MAX_FIX,
     summary: summary || review?.summary || '',
-    reports,
-    plan: run.plan,
-    work_summaries: run.work,
-    changed_files: run.changed,
-    ac_results: review ? acResultsOf(review) : [],
-    advisories: ev ? ev.advisory.map(findingLine) : [],
-    waived: run.waived,
-    ...(ev && ev.preexisting.length ? { preexisting_failures: ev.preexisting } : {}),
-    ...(remaining.length ? { remaining } : {}),
-    ...(run.mdUpdates.length ? { project_md_updates: run.mdUpdates } : {}),
     ...(reason ? { reason } : {}),
+    reports,
+    ...(final ? { changed_files: run.changed } : {}),
+    ...(run.waived.length ? { waived: run.waived } : {}),
+    ...(remaining.length ? { remaining } : {}),
     ...extra,
     ...(state ? { next, state } : {}),
     trail,
   }
-  if (status === 'PASSED' || status === 'FAILED') result.pr_summary = prSummary(result, review ? review.checks.summary : '')
+  if (final) {
+    const full = {
+      ...result,
+      plan: run.plan,
+      work_summaries: run.work,
+      waived: run.waived,
+      ac_results: review ? acResultsOf(review) : [],
+      advisories: ev ? ev.advisory.map(findingLine) : [],
+      ...(ev && ev.preexisting.length ? { preexisting_failures: ev.preexisting } : {}),
+      ...(run.mdUpdates.length ? { project_md_updates: run.mdUpdates } : {}),
+    }
+    result.pr_summary = prSummary(full, review ? review.checks.summary : '')
+  }
   return result
 }
 
-// 검수 한 라운드: 블라인드 검수 → (추적 중인 차단 지적이 있으면) 재확인 → 판정.
+// ---------------------------------------------------------------- 자동 배정 (fix_policy "auto")
+// 위치 문자열에서 경로 후보를 모두 뽑는다: `src/a.ts:12`, "src/a.ts" (L12), src/a.ts#L12, - **src/a.ts:12**, src/a.ts:3, src/b.ts:9 등.
+// 경로처럼 보이지 않는 토큰(슬래시도 확장자도 없음)은 버리고, 절대 경로는 저장소 루트를 알면 상대 경로로 바꾼다.
+const PATH_LIKE = /\/|\.[A-Za-z0-9]{1,8}$/
+const pathsOf = (location) => {
+  const paths = []
+  for (const raw of String(location || '').split(/[\s,;]+/)) {
+    const token = raw
+      .replace(/^[`'"([*_~-]+/, '')
+      .replace(/[`'")\]*_~]+$/, '')
+      .split(/:(?=\d)|#L?(?=\d)/)[0]
+      .replace(/[.,:;]+$/, '')
+      .replace(/\\/g, '/')
+    if (!token || !PATH_LIKE.test(token) || /(^|\/)\.\.(\/|$)/.test(token)) continue
+    const p = relPath(token)
+    if (!ABS_PATH.test(p) && !paths.includes(p)) paths.push(p)
+  }
+  return paths
+}
+// 항목을 담당한 작업: 지적은 위치의 모든 경로가 같은 한 작업의 영역일 때(가장 구체적으로 맞는 작업), AC는 그 AC를 맡은 작업이 하나일 때.
+// 담당 파일이 없는 작업(저장소 전체)은 작업이 하나뿐일 때만 담당으로 본다. 정할 수 없으면 null.
+const ownerOfItem = (item) => {
+  if (AC_IDS.includes(item)) {
+    const hits = run.owners.filter((o) => o.acs.includes(item))
+    return hits.length === 1 ? hits[0] : null
+  }
+  const f = run.tracked.find((x) => x.id === item)
+  const paths = f ? pathsOf(f.location) : []
+  if (!paths.length) return null
+  const scoped = run.owners.length === 1 ? run.owners : run.owners.filter((o) => o.files.length)
+  let owner = null
+  for (const path of paths) {
+    let best = []
+    let bestLen = -1
+    for (const o of scoped) {
+      for (const file of o.files.length ? o.files : ['']) {
+        const base = globBase(file)
+        if (!isUnder(path, base)) continue
+        if (base.length > bestLen) {
+          best = [o]
+          bestLen = base.length
+        } else if (base.length === bestLen && !best.includes(o)) {
+          best.push(o)
+        }
+      }
+    }
+    if (best.length !== 1 || (owner && owner !== best[0])) return null
+    owner = best[0]
+  }
+  return owner
+}
+// 등급: 담당 작업이 있으면 그 등급, 없으면 작업 중 최고 등급과 defaultTier 중 높은 쪽. blocker는 blockerFloor 이상.
+// 마지막 수정 뒤에도 열려 있는 항목은 그 배정 등급보다 한 단계 올린다.
+const autoTier = (item, owner) => {
+  const f = run.tracked.find((x) => x.id === item)
+  let tier = owner ? owner.tier : maxTier(CONFIG.defaultTier, ...run.owners.map((o) => o.tier))
+  if (f && f.severity === 'blocker') tier = maxTier(tier, CONFIG.autoFix.blockerFloor)
+  if (run.itemTiers[item]) tier = maxTier(tier, bumpTier(run.itemTiers[item]))
+  return tier
+}
+// 담당 작업별로 묶어 병렬 배정한다. 다음이면 수정자 하나에 저장소 전체 범위로 모두 맡긴다:
+// 담당을 정할 수 없는 항목이 있음 · 다시 열린 항목이 있음(이전 범위로는 해결되지 않았음) · 묶음끼리 파일이 겹침.
+const autoAssign = (items) => {
+  const groups = new Map()
+  let whole = false
+  const tierOf = {}
+  for (const item of items) {
+    const owner = run.itemTiers[item] ? null : ownerOfItem(item)
+    if (!owner) whole = true
+    tierOf[item] = autoTier(item, owner)
+    const key = owner ? owner.id : ''
+    if (!groups.has(key)) groups.set(key, { owner, items: [] })
+    groups.get(key).items.push(item)
+  }
+  const all = [...groups.values()]
+  const single = (files) => [{ id: `F${run.round}-1`, tier: maxTier(...items.map((id) => tierOf[id])), items, files, instructions: '', auto: true }]
+  if (whole) return single([])
+  if (all.length === 1) return single(all[0].owner.files)
+  const list = all.map((g, i) => ({
+    id: `F${run.round}-${i + 1}`,
+    tier: maxTier(...g.items.map((id) => tierOf[id])),
+    items: g.items,
+    files: g.owner.files,
+    instructions: '',
+    auto: true,
+  }))
+  if (!concurrencyError(list, () => false)) return list
+  return single(all.some((g) => !g.owner.files.length) ? [] : [...new Set(all.flatMap((g) => g.owner.files))])
+}
+
+// 열린 항목을 리드가 판단할 수 있는 형태로 펼친다. 다시 열린 항목에는 마지막 배정 등급과 그 조치를 붙인다.
+const openItemsOf = (ids, last) =>
+  ids.map((id) => {
+    const extra = {
+      ...(run.itemTiers[id] ? { prev_tier: run.itemTiers[id] } : {}),
+      ...(run.attempts[id] ? { prev_attempt: run.attempts[id] } : {}),
+    }
+    const f = run.tracked.find((x) => x.id === id)
+    if (f) return { id, kind: 'finding', severity: f.severity, title: f.title, location: f.location, detail: f.problem, ...(f.last ? { last: f.last } : {}), ...extra }
+    if (AC_IDS.includes(id)) return { id, kind: 'ac', title: AC_BODY[id], detail: last.ac_results[id]?.evidence || '판정 없음', ...extra }
+    return {
+      id,
+      kind: 'checks',
+      title: '검증 명령 실패',
+      detail: last.checks.summary + (last.missing_preexisting_evidence ? ' (PREEXISTING_ONLY 근거 누락으로 실패 처리)' : ''),
+      ...extra,
+    }
+  })
+
+// ---------------------------------------------------------------- 검수 라운드
+// 블라인드 검수 → (추적 중인 차단 지적이 있으면) 재확인 → 판정.
 // 같은 작업 트리에서 검증 명령이 서로 간섭하지 않도록 두 검수자는 차례로 실행한다.
 const reviewRound = async (round) => {
   phase('검수')
@@ -894,7 +1130,6 @@ const reviewRound = async (round) => {
     blocking: ev.blocking.length,
     unresolved_prior: ev.unresolvedPrior.length,
     advisories: ev.advisory.length,
-    summary: review.summary,
   })
   log(
     `${SPEC.title}: 검수 ${round} ${ev.pass ? 'PASS' : 'FAIL'} ` +
@@ -914,16 +1149,10 @@ const reviewRound = async (round) => {
   if (ev.pass) return finish('PASSED', { review, ev, summary: `검수 ${round} PASS — ${review.summary}` })
 
   const openFindings = run.tracked.filter((f) => ev.unresolvedPrior.includes(f.id) || ev.blocking.includes(f))
-  const openItems = [
-    ...openFindings.map((f) => ({ id: f.id, kind: 'finding', severity: f.severity, title: f.title, location: f.location, detail: f.problem, ...(f.last ? { last: f.last } : {}) })),
-    ...ev.notMet.map((id) => ({ id, kind: 'ac', title: AC_BODY[id], detail: review.ac_results?.[id]?.evidence || '판정 없음' })),
-    ...(ev.checksOk
-      ? []
-      : [{ id: 'CHECKS', kind: 'checks', title: '검증 명령 실패', detail: review.checks.summary + (ev.missingPreexistingEvidence ? ' (PREEXISTING_ONLY 근거 누락으로 실패 처리)' : '') }]),
-  ]
   const openState = {
-    open: openItems.map((o) => o.id),
-    advisories: ev.advisory,
+    open: [...openFindings.map((f) => f.id), ...ev.notMet, ...(ev.checksOk ? [] : ['CHECKS'])],
+    // 권고는 수정자에게 선택 반영용으로만 쓰므로 근거 원문은 빼고 담는다.
+    advisories: ev.advisory.map((f) => ({ id: f.id, severity: f.severity, title: f.title, location: f.location, problem: f.problem, expected: f.expected })),
     last: {
       summary: review.summary,
       checks: { status: review.checks.status, summary: review.checks.summary, preexisting: ev.preexisting },
@@ -931,6 +1160,7 @@ const reviewRound = async (round) => {
       ac_results: Object.fromEntries(acResultsOf(review).map((a) => [a.id, { status: a.status, evidence: a.evidence }])),
     },
   }
+  const openItems = openItemsOf(openState.open, openState.last)
 
   if (round === MAX_REVIEW) {
     const remaining = [
@@ -948,6 +1178,9 @@ const reviewRound = async (round) => {
     })
   }
 
+  // auto: 리드에게 돌아가지 않고 규칙대로 배정해 이어 간다.
+  if (AUTO) return await runFix(openState, { assignments: [], waived: [], autoItems: openState.open })
+
   return finish('NEEDS_FIX', {
     review,
     ev,
@@ -960,6 +1193,93 @@ const reviewRound = async (round) => {
   })
 }
 
+// ---------------------------------------------------------------- 수정 라운드
+// ctx: 직전 검수에서 열린 항목 { open, advisories, last }
+// fix: { assignments: 리드 배정, waived: 리드 면제, autoItems: 자동 배정할 항목 (auto가 아니면 null) }
+const runFix = async (ctx, fix) => {
+  const k = run.fixes + 1
+  if (fix.waived.length) {
+    run.waived = [...run.waived, ...fix.waived.map((w) => ({ ...w, title: run.tracked.find((f) => f.id === w.id)?.title || '' }))]
+    run.tracked = run.tracked.filter((f) => !fix.waived.some((w) => w.id === f.id))
+    for (const w of fix.waived) log(`${SPEC.title}: ${w.id} 리드 면제 — ${w.reason}`)
+  }
+  const assignments = fix.autoItems && fix.autoItems.length ? autoAssign(fix.autoItems) : fix.assignments
+
+  if (!assignments.length) {
+    trail.push({ stage: 'waive', round: run.round, waived: fix.waived.map((w) => w.id) })
+    if (ctx.stale) {
+      // 수정자가 중단된 뒤라 작업 트리가 마지막 검수와 다를 수 있다. 면제만으로 끝내지 않고 다시 검수한다.
+      log(`${SPEC.title}: 중단된 수정 이후의 작업 트리를 다시 검수합니다`)
+      return await reviewRound(run.round + 1)
+    }
+    // 열린 항목이 모두 면제된 차단 지적뿐이고 작업 트리는 마지막 검수 그대로이므로, 그 검수로 통과를 확정한다.
+    const last = ctx.last
+    const review = {
+      summary: last.summary,
+      checks: { status: last.checks.status, summary: last.checks.summary },
+      ac_results: last.ac_results,
+    }
+    const ev = { advisory: ctx.advisories, preexisting: last.checks.preexisting }
+    return finish('PASSED', { review, ev, summary: `검수 ${run.round}의 남은 차단 지적을 리드가 면제하여 통과 (${last.summary})` })
+  }
+
+  const auto = assignments.some((a) => a.auto)
+  if (auto) trail.push({ stage: 'auto-assign', round: k, assignments: assignments.map((a) => `${a.id} ${a.tier}: ${a.items.join(', ')}`) })
+  phase('수정')
+  log(
+    `${SPEC.title}: 수정 ${k}/${MAX_FIX} 시작 (` +
+      (auto ? `자동 배정 ${assignments.map((a) => `${a.id} ${a.tier} ← ${a.items.join(', ')}`).join(' · ')}` : `배정 ${assignments.length}개`) +
+      ')'
+  )
+  const fixCalls = await Promise.all(
+    assignments.map((a) =>
+      call(fixPrompt(a, k, ctx, assignments), {
+        agentType: 'fixer',
+        ...tierOpts(a.tier),
+        label: `수정 ${k}/${MAX_FIX} · ${a.id} (${a.tier})`,
+        phase: '수정',
+        schema: buildFixSchema(a.items.filter((id) => run.tracked.some((f) => f.id === id))),
+      })
+    )
+  )
+  for (const c of fixCalls) if (c.data) c.data.changed_files = relFiles(c.data.changed_files)
+  for (const [i, a] of assignments.entries()) reports.push(fixerReport(a, fixCalls[i]))
+  const failed = assignments.map((a, i) => (fixCalls[i].error ? `${a.id}(${fixCalls[i].error})` : null)).filter(Boolean)
+  if (failed.length) {
+    // 재시도용 state: 이번 면제와 성공한 배정의 변경 파일을 반영하고, 수정 횟수는 쓰지 않은 것으로 둔다.
+    // 중단된 수정자도 파일을 바꿨을 수 있으므로 stale로 표시한다(면제만으로는 통과시키지 않고 다시 검수).
+    for (const c of fixCalls) if (c.data) record(c.data)
+    const open = ctx.open.filter((id) => !fix.waived.some((w) => w.id === id))
+    return finish('ABORTED', {
+      reason: `수정 에이전트 실행 실패: ${failed.join(', ')} (수정 이후 재검수 결과 없음)`,
+      state: makeState('fix', { open, advisories: ctx.advisories, last: ctx.last, stale: true }),
+      next: auto ? NEXT.retryAuto : NEXT.retryFix,
+      // auto에서는 리드가 열린 항목을 본 적이 없으므로 함께 싣는다.
+      ...(auto ? { extra: { open_items: openItemsOf(open, ctx.last) } } : {}),
+    })
+  }
+  run.fixes = k
+
+  for (const [i, a] of assignments.entries()) {
+    const fx = fixCalls[i].data
+    record(fx)
+    run.work.push(`[수정 ${k} · ${a.id}] ${fx.summary}`)
+    run.plan.push({ stage: `수정 ${k}`, id: a.id, tier: tierLabel(a.tier), status: 'DONE', title: a.items.join(', ') + (a.auto ? ' (자동 배정)' : '') })
+    for (const id of a.items) {
+      run.itemTiers[id] = a.tier
+      const r = fx.resolutions?.[id]
+      run.attempts[id] = compact({
+        assignment: a.id,
+        action: r ? r.action : '수정',
+        detail: r ? r.detail : fx.summary,
+        scope_requests: fx.scope_requests,
+      })
+    }
+  }
+
+  return await reviewRound(run.round + 1)
+}
+
 // ---------------------------------------------------------------- 실행: build
 if (STAGE === 'build') {
   phase('구현')
@@ -967,7 +1287,7 @@ if (STAGE === 'build') {
   log(
     `${SPEC.title}: 구현 시작 (작업 ${pending.length}개` +
       (pending.length < TASKS.length ? ` · 이미 완료 ${TASKS.length - pending.length}개` : '') +
-      `, AC ${AC_IDS.length}개, 최대 수정 ${MAX_FIX}회)`
+      `, AC ${AC_IDS.length}개, 최대 수정 ${MAX_FIX}회${AUTO ? ' · 자동 배정' : ''})`
   )
 
   // 의존성이 없는 작업은 동시에, 의존 작업은 선행 작업이 끝나는 즉시 시작한다.
@@ -991,7 +1311,7 @@ if (STAGE === 'build') {
             schema: buildDevSchema(t.acs),
           })
           if (res.error) return { id: t.id, status: 'ABORTED', reason: res.error }
-          return { id: t.id, ...res.data }
+          return { id: t.id, ...res.data, changed_files: relFiles(res.data.changed_files) }
         })()
       )
     }
@@ -1009,16 +1329,7 @@ if (STAGE === 'build') {
       run.work.push(`[구현 ${t.id}] ${o.summary}`)
       done[t.id] = { summary: o.summary, changed_files: o.changed_files || [], handoff_notes: o.handoff_notes || '' }
     }
-    reports.push({ ...o, title: t.title, tier: tierLabel(t.tier) })
-    trail.push({
-      stage: 'build',
-      task: t.id,
-      tier: t.tier,
-      status: o.status,
-      changed_files: (o.changed_files || []).length,
-      checks: (o.checks_run || []).map((c) => `${c.command}:${c.result}`),
-      ...(hasFailedCheck(o.checks_run) ? { self_check_failed: true } : {}),
-    })
+    reports.push(workerReport(t, o))
   }
 
   const aborted = outcomes.filter((o) => o.status === 'ABORTED')
@@ -1038,79 +1349,4 @@ if (STAGE === 'build') {
 if (STAGE === 'review') return await reviewRound(run.round + 1)
 
 // ---------------------------------------------------------------- 실행: fix
-const k = run.fixes + 1
-run.waived = [
-  ...run.waived,
-  ...FIX.waived.map((w) => ({ ...w, title: run.tracked.find((f) => f.id === w.id)?.title || '' })),
-]
-run.tracked = run.tracked.filter((f) => !FIX.waived.some((w) => w.id === f.id))
-for (const w of FIX.waived) log(`${SPEC.title}: ${w.id} 리드 면제 — ${w.reason}`)
-
-if (!FIX.assignments.length) {
-  // 열린 항목이 모두 면제된 차단 지적뿐이다. 작업 트리는 직전 검수 그대로이므로 그 검수로 통과를 확정한다.
-  trail.push({ stage: 'waive', round: run.round, waived: FIX.waived.map((w) => w.id) })
-  const last = PREV.last
-  const review = {
-    summary: last.summary,
-    checks: { status: last.checks.status, summary: last.checks.summary },
-    ac_results: last.ac_results,
-  }
-  const ev = { advisory: PREV.advisories, preexisting: last.checks.preexisting }
-  return finish('PASSED', { review, ev, summary: `검수 ${run.round}의 남은 차단 지적을 리드가 면제하여 통과 (${last.summary})` })
-}
-
-phase('수정')
-log(`${SPEC.title}: 수정 ${k}/${MAX_FIX} 시작 (배정 ${FIX.assignments.length}개)`)
-const fixCalls = await Promise.all(
-  FIX.assignments.map((a) =>
-    call(fixPrompt(a, k), {
-      agentType: 'fixer',
-      ...tierOpts(a.tier),
-      label: `수정 ${k}/${MAX_FIX} · ${a.id} (${a.tier})`,
-      phase: '수정',
-      schema: buildFixSchema(a.items.filter((id) => run.tracked.some((f) => f.id === id))),
-    })
-  )
-)
-const fixFailed = []
-for (const [i, a] of FIX.assignments.entries()) {
-  const c = fixCalls[i]
-  if (c.error) {
-    fixFailed.push(`${a.id}(${c.error})`)
-    reports.push({ id: a.id, tier: tierLabel(a.tier), items: a.items, status: 'ABORTED', reason: c.error })
-  } else {
-    reports.push({ id: a.id, tier: tierLabel(a.tier), items: a.items, status: 'DONE', ...c.data })
-  }
-}
-if (fixFailed.length) {
-  // 재시도용 state: 이번 면제와 성공한 배정의 변경 파일을 반영하고, 수정 횟수는 쓰지 않은 것으로 둔다.
-  for (const c of fixCalls) if (c.data) record(c.data)
-  return finish('ABORTED', {
-    reason: `수정 에이전트 실행 실패: ${fixFailed.join(', ')} (수정 이후 재검수 결과 없음)`,
-    state: makeState('fix', {
-      open: PREV.open.filter((id) => !FIX.waived.some((w) => w.id === id)),
-      advisories: PREV.advisories,
-      last: PREV.last,
-    }),
-    next: NEXT.retryFix,
-  })
-}
-run.fixes = k
-
-for (const [i, a] of FIX.assignments.entries()) {
-  const fx = fixCalls[i].data
-  record(fx)
-  run.work.push(`[수정 ${k} · ${a.id}] ${fx.summary}`)
-  run.plan.push({ stage: `수정 ${k}`, id: a.id, tier: tierLabel(a.tier), status: 'DONE', title: a.items.join(', ') })
-  trail.push({
-    stage: 'fix',
-    round: k,
-    assignment: a.id,
-    tier: a.tier,
-    items: a.items,
-    disputed: Object.entries(fx.resolutions || {}).filter(([, r]) => r.action === 'DISPUTED').map(([id]) => id),
-    checks: (fx.checks_run || []).map((c) => `${c.command}:${c.result}`),
-  })
-}
-
-return await reviewRound(run.round + 1)
+return await runFix({ open: PREV.open, advisories: PREV.advisories, last: PREV.last, stale: !!PREV.stale }, FIX)
